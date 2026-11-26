@@ -45,6 +45,8 @@ from shop_bot.data_manager.database import (
     set_terms_agreed,
     get_setting,
     get_all_hosts,
+    get_enabled_xui_host_names,
+    get_all_xui_host_health,
     get_plans_for_host,
     get_plan_by_id,
     log_transaction,
@@ -54,6 +56,7 @@ from shop_bot.data_manager.database import (
     bind_cryptobot_invoice,
     reserve_pending_transaction,
     update_reserved_transaction_metadata,
+    commit_global_payment_entitlement,
     is_reserved_transaction_fulfillment_allowed,
     apply_payment_accounting_once,
     finalize_reserved_transaction,
@@ -405,16 +408,25 @@ def has_active_global_subscription(active_paid_keys: list[dict]) -> bool:
         logger.warning(f"Error getting global plan IDs: {e}")
         global_plan_ids = set()
 
+    enabled_xui_hosts = get_enabled_xui_host_names()
     for key in active_paid_keys:
-        if is_global_xui_key(key, global_plan_ids):
+        if key.get("host_name") in enabled_xui_hosts and is_global_xui_key(
+            key, global_plan_ids
+        ):
             return True
     return False
 
 
 def get_active_trial_keys(user_id: int) -> list[dict]:
     now = time_utils.get_msk_now()
+    enabled_xui_hosts = get_enabled_xui_host_names()
     active_keys: list[dict] = []
     for key in get_user_trial_keys(user_id):
+        if (
+            key.get("service_type", "xui") != "xui"
+            or key.get("host_name") not in enabled_xui_hosts
+        ):
+            continue
         expiry_dt = time_utils.parse_iso_to_msk(key.get("expiry_date"))
         if expiry_dt and expiry_dt > now:
             active_keys.append(key)
@@ -487,10 +499,12 @@ def get_active_global_paid_keys(user_id: int) -> list[dict]:
         logger.warning(f"Error getting global plan IDs: {e}")
         global_plan_ids = set()
 
+    enabled_xui_hosts = get_enabled_xui_host_names()
     return [
         key
         for key in get_active_paid_keys(user_id)
-        if is_global_xui_key(key, global_plan_ids)
+        if key.get("host_name") in enabled_xui_hosts
+        and is_global_xui_key(key, global_plan_ids)
     ]
 
 
@@ -1783,7 +1797,6 @@ def get_user_router() -> Router:
     async def show_global_info_handler(callback: types.CallbackQuery):
         await callback.answer()
         user_id = callback.from_user.id
-        paid_keys = get_active_paid_keys(user_id)
         global_paid_keys = get_active_global_paid_keys(user_id)
         trial_keys = get_active_trial_keys(user_id)
         is_paid_global = bool(global_paid_keys)
@@ -1791,7 +1804,7 @@ def get_user_router() -> Router:
 
         user_token = get_or_create_subscription_token(user_id)
 
-        if not has_active_global_access(paid_keys, trial_keys):
+        if not user_keys:
             await callback.message.edit_text(
                 "У вас нет активной глобальной подписки.",
                 reply_markup=keyboards.create_back_to_menu_keyboard(),
@@ -4492,11 +4505,21 @@ async def _execute_payment_for_hosts(
     """Create/extend keys on all target hosts and update DB."""
     results: list[dict] = []
     primary_key_id: int | None = None
+    unavailable_hosts = set()
+    if purchase_host_name == "ALL":
+        now = time_utils.get_msk_now()
+        for health in await asyncio.to_thread(get_all_xui_host_health):
+            checked = time_utils.parse_iso_to_msk(health.get("checked_at"))
+            if (not health.get("is_available") and checked
+                    and 0 <= (now - checked).total_seconds() <= 300):
+                unavailable_hosts.add(health["host_name"])
 
     async def process_host(item):
         nonlocal primary_key_id
         h_name, h_email = item
         try:
+            if h_name in unavailable_hosts:
+                return  # DB entitlement and reconciliation retain this host's term.
             if metadata is not None and not _payment_attempt_is_current(metadata):
                 return
             existing_key_db = None
@@ -4842,22 +4865,19 @@ async def process_successful_payment(bot: Bot, metadata: dict) -> bool:
                 for host, _email in hosts_to_process
                 if host not in successful_hosts
             ]
-            logger.error(
-                "Global payment fulfillment incomplete for user %s: %s/%s hosts, failed=%s",
+            if not provider_payment_id or not commit_global_payment_entitlement(
+                str(provider_payment_id), metadata,
+                list(successful_hosts), [host for host, _ in hosts_to_process],
+            ):
+                logger.error("Could not persist deferred global payment entitlement.")
+                return False
+            logger.warning(
+                "Global payment activated for user %s: %s/%s hosts, deferred=%s",
                 user_id,
                 len(results),
                 len(hosts_to_process),
                 failed_hosts,
             )
-            try:
-                await processing_message.delete()
-            except Exception as e:
-                logger.warning(
-                    "Could not remove incomplete global payment status for user %s: %s",
-                    user_id,
-                    e,
-                )
-            return False
 
         price = float(metadata.get("price"))
 
@@ -5042,8 +5062,9 @@ async def process_successful_payment(bot: Bot, metadata: dict) -> bool:
             ]
             if failed_hosts:
                 final_text += (
-                    "\n\n❌ <b>Внимание:</b> Не удалось создать ключи на следующих серверах (свяжитесь с админом):\n- "
-                    + "\n- ".join(failed_hosts)
+                    f"\n\n🌍 Доступно серверов: {len(results)}. "
+                    "Остальные временно недоступны и подключатся автоматически "
+                    "после восстановления. Срок подписки сохранён."
                 )
 
             try:

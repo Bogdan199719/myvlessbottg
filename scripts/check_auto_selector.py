@@ -161,6 +161,21 @@ def main() -> int:
         f"{selections}"
     )
 
+    for number in range(30):
+        pinned = select_automatic_host(
+            configs, equal_health, f"pinned-{number}", preferred_host="busy"
+        )
+        assert pinned and pinned["host_name"] == "busy"
+    for name in ("busy", "stale", "missing"):
+        assert select_automatic_host(
+            configs, health, "restricted", preferred_host=name
+        ) is None
+    assert select_automatic_host(
+        {"fast": configs["fast"]}, stopped_xray, "restricted", preferred_host="fast"
+    ) is None
+    assert select_automatic_host(
+        {"fast": configs["fast"]}, future_health, "restricted", preferred_host="fast"
+    ) is None
     print("OK: automatic selector is safe, stable and health-aware.")
     return 0
 

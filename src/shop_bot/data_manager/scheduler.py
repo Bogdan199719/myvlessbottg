@@ -5,6 +5,7 @@ import math
 import time
 
 from datetime import datetime
+from typing import Callable
 from shop_bot.utils import time_utils
 from shop_bot.utils.subscription_rules import configured_trial_days, is_trial_xui_key
 
@@ -35,6 +36,8 @@ _DEFAULT_PROVISION_TIMEOUT_SECONDS = 45
 _HOST_FAILURE_BACKOFF_SECONDS = 15 * 60
 _HOST_STATE_SYNC_TIMEOUT_SECONDS = 120
 _host_failure_backoff: dict[str, float] = {}
+_PROVISION_RETRY_SECONDS = 60
+_provision_failure_backoff: dict[str, float] = {}
 _PANEL_SNAPSHOT_TIMEOUT_SECONDS = 120
 _MTG_ENFORCE_REQUEST_TIMEOUT_SECONDS = 20
 _MTG_ENFORCE_MAX_CONCURRENCY = 8
@@ -125,6 +128,27 @@ def _mark_host_failure(host_name: str, reason: str) -> None:
 
 def _mark_host_success(host_name: str) -> None:
     _host_failure_backoff.pop(host_name, None)
+
+
+def _is_provision_in_failure_backoff(host_name: str) -> bool:
+    retry_at = _provision_failure_backoff.get(host_name)
+    if retry_at is None:
+        return False
+    if time.monotonic() >= retry_at:
+        _provision_failure_backoff.pop(host_name, None)
+        return False
+    return True
+
+
+def _mark_provision_failure(host_name: str, reason: str) -> None:
+    # Concurrent admin/scheduler passes must not postpone an existing retry.
+    if not _is_provision_in_failure_backoff(host_name):
+        _provision_failure_backoff[host_name] = time.monotonic() + _PROVISION_RETRY_SECONDS
+        logger.warning(
+            "Scheduler: Provisioning on host '%s' will retry automatically in %s seconds: %s",
+            host_name, _PROVISION_RETRY_SECONDS, reason,
+        )
+    _mark_host_failure(host_name, reason)
 
 
 def _is_mtg_host_in_failure_backoff(host_name: str) -> bool:
@@ -631,6 +655,7 @@ async def _process_notification(
 async def check_expiring_subscriptions(bot: Bot):
     logger.info("Scheduler: Checking for expiring subscriptions...")
     all_keys = await asyncio.to_thread(database.get_all_keys)
+    enabled_xui_hosts = await asyncio.to_thread(database.get_enabled_xui_host_names)
     current_time = time_utils.get_msk_now()
     trial_days = configured_trial_days(
         await asyncio.to_thread(database.get_setting, "trial_duration_days")
@@ -652,6 +677,8 @@ async def check_expiring_subscriptions(bot: Bot):
     for key in all_keys:
         try:
             service_type = key.get("service_type", "xui")
+            if service_type == "xui" and key.get("host_name") not in enabled_xui_hosts:
+                continue
             plan_id = int(key.get("plan_id", 0) or 0)
             if service_type == "xui" and plan_id <= 0:
                 bucket = (
@@ -1146,7 +1173,9 @@ async def cleanup_old_notifications():
         logger.error(f"Scheduler: Failed to cleanup old notifications: {e}")
 
 
-async def auto_provision_new_hosts_for_global_users():
+async def auto_provision_new_hosts_for_global_users(
+    progress: Callable[[], None] | None = None,
+):
     """
     Auto-provision keys on new hosts for all users with active global subscriptions.
 
@@ -1206,8 +1235,11 @@ async def auto_provision_new_hosts_for_global_users():
     total_errors = 0
 
     provision_timeout = _provision_timeout_seconds()
+    failed_hosts: set[str] = set()
 
     for user_id, user_keys in keys_by_user.items():
+        if progress:
+            progress()
         # Most users have complete access; avoid reserving them unnecessarily.
         snapshot_now = time_utils.get_msk_now()
         active_snapshot_hosts = {
@@ -1310,8 +1342,10 @@ async def auto_provision_new_hosts_for_global_users():
             total_users_processed += 1
 
             # Provision keys on missing hosts
-            for host_name in missing_hosts:
-                if _is_host_in_failure_backoff(host_name):
+            for host_name in sorted(missing_hosts):
+                if progress:
+                    progress()
+                if host_name in failed_hosts or _is_provision_in_failure_backoff(host_name):
                     logger.debug(
                         "Scheduler: Host '%s' is in failure backoff; auto-provision skipped.",
                         host_name,
@@ -1363,12 +1397,14 @@ async def auto_provision_new_hosts_for_global_users():
                         if not persisted:
                             raise RuntimeError("Auto-provision result could not be safely persisted")
                         total_keys_created += 1
+                        _provision_failure_backoff.pop(host_name, None)
                         _mark_host_success(host_name)
                         logger.info(
                             f"Scheduler: Successfully created key for user {user_id} on host '{host_name}'"
                         )
                     else:
-                        _mark_host_failure(
+                        failed_hosts.add(host_name)
+                        _mark_provision_failure(
                             host_name, "auto-provision returned no result"
                         )
                         logger.error(
@@ -1377,14 +1413,16 @@ async def auto_provision_new_hosts_for_global_users():
                         total_errors += 1
 
                 except asyncio.TimeoutError:
-                    _mark_host_failure(host_name, "auto-provision timed out")
+                    failed_hosts.add(host_name)
+                    _mark_provision_failure(host_name, "auto-provision timed out")
                     logger.error(
                         f"Scheduler: Timeout provisioning key for user {user_id} on host '{host_name}' "
                         f"after {provision_timeout}s"
                     )
                     total_errors += 1
                 except Exception as e:
-                    _mark_host_failure(host_name, str(e))
+                    failed_hosts.add(host_name)
+                    _mark_provision_failure(host_name, str(e))
                     logger.error(
                         f"Scheduler: Error provisioning key for user {user_id} on host '{host_name}': {e}"
                     )
@@ -1397,6 +1435,8 @@ async def auto_provision_new_hosts_for_global_users():
             total_errors += 1
         finally:
             subscription_operations.release(user_id)
+            if progress:
+                progress()
 
     logger.info(
         f"Scheduler: Auto-provision finished. Users processed: {total_users_processed}, Keys created: {total_keys_created}, Errors: {total_errors}"
@@ -2174,7 +2214,6 @@ async def periodic_subscription_check(bot_controller: BotController):
     # Track when XTLS sync was last performed (run every 5 min instead of every CHECK_INTERVAL)
     xtls_sync_interval = 300  # 5 minutes
     last_xtls_sync_time = 0
-    last_host_health_time = 0
     last_ip_limit_time = 0
     last_client_state_enforce_time = 0
 
@@ -2224,24 +2263,7 @@ async def periodic_subscription_check(bot_controller: BotController):
             )
             cycle_error = cycle_error or not step_ok
 
-            # Auto-provision new hosts for global subscription users
-            step_ok = await _run_scheduler_step(
-                bot_controller, "subscriptions", "auto_provision_new_hosts_for_global_users",
-                lambda: auto_provision_new_hosts_for_global_users(),
-            )
-            cycle_error = cycle_error or not step_ok
-
-            # Run XTLS sync separately on its own interval (every 5 minutes)
             current_time = time.time()
-            if current_time - last_host_health_time >= _HOST_HEALTH_INTERVAL_SECONDS:
-                step_ok = await _run_scheduler_step(
-                    bot_controller, "subscriptions", "refresh_xui_host_health",
-                    lambda: refresh_xui_host_health(),
-                )
-                cycle_error = cycle_error or not step_ok
-                if step_ok:
-                    last_host_health_time = time.time()
-
             if current_time - last_ip_limit_time >= _IP_LIMIT_INTERVAL_SECONDS:
                 warning_bot = None
                 if bot_controller.get_status().get("is_running"):
@@ -2281,6 +2303,47 @@ async def periodic_subscription_check(bot_controller: BotController):
         if monitor:
             monitor.cycle_finished("subscriptions", error=cycle_error)
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+async def periodic_provisioning_check(bot_controller):
+    """Reconcile missing hosts without delaying maintenance or health probes."""
+    monitor = getattr(bot_controller, "runtime_health", None)
+    await asyncio.sleep(_STARTUP_DELAY_SECONDS)
+    while True:
+        if monitor:
+            monitor.cycle_started("provisioning")
+
+        def progress():
+            if monitor:
+                monitor.progress(
+                    "provisioning", "auto_provision_new_hosts_for_global_users"
+                )
+
+        step_ok = await _run_scheduler_step(
+            bot_controller, "provisioning", "auto_provision_new_hosts_for_global_users",
+            lambda: auto_provision_new_hosts_for_global_users(progress=progress),
+        )
+        if monitor:
+            monitor.cycle_finished("provisioning", error=not step_ok)
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+async def periodic_host_health_check(bot_controller):
+    """Keep automatic selection metrics fresh during long maintenance passes."""
+    monitor = getattr(bot_controller, "runtime_health", None)
+    await asyncio.sleep(_STARTUP_DELAY_SECONDS)
+    while True:
+        if monitor:
+            monitor.cycle_started("host_health")
+        step_ok = await _run_scheduler_step(
+            bot_controller, "host_health", "refresh_xui_host_health",
+            refresh_xui_host_health,
+        )
+        if monitor:
+            monitor.cycle_finished("host_health", error=not step_ok)
+        await asyncio.sleep(
+            _HOST_HEALTH_INTERVAL_SECONDS if step_ok else CHECK_INTERVAL_SECONDS
+        )
 
 
 async def periodic_notification_check(bot_controller):

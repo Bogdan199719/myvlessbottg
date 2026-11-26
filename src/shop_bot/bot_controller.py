@@ -83,7 +83,11 @@ class BotController:
         try:
             while self._is_bot_marked_running(name):
                 try:
-                    await dp.start_polling(bot)
+                    # The combined application owns SIGTERM/SIGINT. Dispatchers
+                    # must not replace its shutdown handler when either bot starts.
+                    await dp.start_polling(
+                        bot, handle_signals=False, close_bot_session=False
+                    )
                     break
                 except asyncio.CancelledError:
                     logger.info(
@@ -113,7 +117,7 @@ class BotController:
             logger.info("BotController: Polling for '%s' has gracefully stopped.", name)
             try:
                 if bot:
-                    await bot.close()
+                    await bot.session.close()
             except Exception:
                 logger.error(
                     "BotController: Failed to close '%s' session.",

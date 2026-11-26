@@ -28,6 +28,7 @@ def main() -> int:
         # Fail closed if an unexpected integration tries a network connection.
         with patch.object(socket.socket, "connect", side_effect=AssertionError("Network forbidden")), patch.object(socket.socket, "connect_ex", side_effect=AssertionError("Network forbidden")):
             from shop_bot.data_manager import database as db
+            from shop_bot.data_manager import scheduler
             from shop_bot.bot import handlers
             from shop_bot.webhook_server import app as web
 
@@ -182,18 +183,38 @@ def main() -> int:
                     order("partial")
                     fail_beta = True
                     start = len(panel_calls)
-                    assert post("partial").status_code == 503
+                    assert post("partial").status_code == 200
                     status, checkpoint = state("partial")
-                    assert status == "pending"
+                    assert status == "paid"
                     target = checkpoint["fulfillment_target_expiry_ms"]
                     assert checkpoint["fulfillment_status_message_sent_at"]
-                    assert money() == (100, 1, 10)
+                    assert checkpoint["fulfillment_deferred_hosts"] == ["beta"]
+                    assert money() == (200, 2, 20)
+                    for key in db.get_user_keys(1):
+                        assert handlers.time_utils.get_timestamp_ms(
+                            handlers.time_utils.parse_iso_to_msk(key["expiry_date"])
+                        ) == target
+                    # Once the panel recovers, reconciliation uses the saved paid
+                    # date, without re-entering checkout or charging another term.
                     fail_beta = False
+                    enforced = {}
+
+                    async def enforce_state(host, states):
+                        enforced[host] = states
+                        return {"checked": len(states), "updated": len(states)}
+
+                    with patch.object(scheduler.xui_api, "sync_clients_state_on_host", side_effect=enforce_state):
+                        asyncio.run_coroutine_threadsafe(
+                            scheduler.enforce_clients_state_from_db(), loop
+                        ).result(timeout=5)
+                    assert set(enforced) == {"alpha", "beta"}
+                    for states in enforced.values():
+                        assert all(s["expiry_timestamp_ms"] == target and s["enabled"] for s in states.values())
                     assert post("partial").status_code == 200
                     assert state("partial")[0] == "paid"
                     assert state("partial")[1]["fulfillment_target_expiry_ms"] == target
                     assert all(call["target_expiry_ms"] == target for call in panel_calls[start:])
-                    assert len(panel_calls[start:]) == 4
+                    assert len(panel_calls[start:]) == 2
                     assert money() == (200, 2, 20)
                     calls = len(panel_calls)
                     assert post("partial").status_code == 200

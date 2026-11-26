@@ -123,6 +123,7 @@ def _global_fulfillment_is_complete_and_idempotent(
         "_target_expiry_ms_for_xui_payment(",
         "update_reserved_transaction_metadata(",
         "len(results) != len(hosts_to_process)",
+        "commit_global_payment_entitlement(",
         "return False",
     )
     required_execute_fragments = (

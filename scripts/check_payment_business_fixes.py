@@ -50,7 +50,8 @@ def main() -> int:
     assert "fulfillment_status_message_sent_at" in process_source
     assert "update_reserved_transaction_metadata(" in process_source
     assert "Оплата получена, но не все серверы выданы" not in process_source
-    assert "Could not remove incomplete global payment status" in process_source
+    assert "commit_global_payment_entitlement(" in process_source
+    assert "Global payment activated for user" in process_source
     assert 'metadata.get("fulfillment_target_corrected_at")' in process_source
     assert "_merge_yookassa_payment_metadata(" in scheduler_source
 

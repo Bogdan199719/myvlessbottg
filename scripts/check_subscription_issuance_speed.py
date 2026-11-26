@@ -255,6 +255,7 @@ async def check_payment():
         "_find_existing_xui_key_for_host": lambda user, host: existing if host == HOSTS[0]["host_name"] else None,
         "update_key_info": fake.update_key_info, "update_key_plan_id": lambda *args: True,
         "add_new_key": fake.add_new_key,
+        "asyncio": asyncio, "get_all_xui_host_health": lambda: [],
     }
     fn = load_function("src/shop_bot/bot/handlers.py", "_execute_payment_for_hosts", namespace)
     target = time_utils.get_timestamp_ms(time_utils.get_msk_now() + timedelta(days=30))
@@ -266,6 +267,26 @@ async def check_payment():
     assert fake.calls[0]["email"] == existing["key_email"]
     assert all(c["target_expiry_ms"] == target for c in fake.calls)
     assert all(c["preserve_longer_expiry"] for c in fake.calls)
+
+    # Fresh panel outage is deferred; a recovered or stale health result is retried.
+    deferred = HOSTS[0]["host_name"]
+    namespace["get_all_xui_host_health"] = lambda: [dict(
+        host_name=deferred, is_available=0,
+        checked_at=(time_utils.get_msk_now() - timedelta(seconds=1)).isoformat(),
+    )]
+    before = len(fake.calls)
+    with patch.object(panel_jobs, "get_host", side_effect=HOST_MAP.get):
+        results, _ = await fn(101, "ALL", "new", 1, 30, [(deferred, "new")], 0, target)
+    assert results == [] and len(fake.calls) == before
+    for health in (
+        dict(host_name=deferred, is_available=1, checked_at=time_utils.get_msk_now().isoformat()),
+        dict(host_name=deferred, is_available=0, checked_at=(time_utils.get_msk_now() - timedelta(minutes=6)).isoformat()),
+    ):
+        namespace["get_all_xui_host_health"] = lambda: [health]
+        with patch.object(panel_jobs, "get_host", side_effect=HOST_MAP.get):
+            results, _ = await fn(101, "ALL", "new", 1, 30, [(deferred, "new")], 0, target)
+        assert len(results) == 1 and results[0]["expiry_timestamp_ms"] == target
+    namespace["get_all_xui_host_health"] = lambda: []
 
     # A panel success with failed DB persistence must never count as issued.
     namespace["update_key_info"] = lambda *args, **kwargs: False

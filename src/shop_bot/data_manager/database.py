@@ -98,7 +98,7 @@ DEFAULT_BOT_SETTINGS = {
     "subscription_name": "AresVPN",
     "subscription_update_interval_hours": "6",
     "subscription_announce": (
-        "🔥 Безлимитный VPN. Продление и поддержка — в Telegram."
+        "Если не работает VPN, нажмите на 🔄, чтобы обновить подписку, или смените страну из списка ниже."
     ),
     "auto_selector_enabled": "false",
     "auto_selector_max_cpu_percent": "90",
@@ -1305,6 +1305,14 @@ def get_all_hosts(only_enabled: bool = False) -> list[dict]:
     except sqlite3.Error as e:
         logging.error(f"Error getting list of all hosts: {e}")
         return []
+
+
+def get_enabled_xui_host_names() -> set[str]:
+    return {
+        host["host_name"]
+        for host in get_all_hosts(only_enabled=True)
+        if host.get("host_name") and host["host_name"] != "ALL"
+    }
 
 
 def update_xui_host_health(host_name: str, metrics: dict) -> bool:
@@ -3762,6 +3770,73 @@ def update_reserved_transaction_metadata(payment_id: str, metadata: dict) -> boo
             payment_id,
             e,
         )
+        return False
+
+
+def commit_global_payment_entitlement(
+    payment_id: str,
+    metadata: dict,
+    successful_hosts: list[str],
+    target_hosts: list[str],
+) -> bool:
+    """Persist paid access despite panel outages; scheduler applies DB state later.
+
+    At least one panel key must already have been issued and persisted. Existing
+    keys on deferred hosts store the desired expiry, never a fabricated client.
+    Missing hosts are handled by global auto-provisioning using these same dates.
+    """
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stored = _owned_processing_metadata(
+                conn, payment_id, metadata.get("processing_attempt_id")
+            )
+            if (stored is None
+                    or not _processing_fulfillment_is_allowed(conn, payment_id, stored)
+                    or stored.get("host_name") != "ALL"
+                    or stored.get("service_type", "xui") != "xui"):
+                return False
+            user_id = int(stored["user_id"])
+            plan_id = int(stored["plan_id"])
+            target_ms = int(stored["fulfillment_target_expiry_ms"])
+            if target_ms <= 0 or target_ms != int(metadata.get("fulfillment_target_expiry_ms") or 0):
+                return False
+            targets = set(target_hosts)
+            successful = set(successful_hosts)
+            if not successful or not successful <= targets:
+                return False
+            keys = conn.execute(
+                "SELECT key_id, host_name, expiry_date FROM vpn_keys "
+                "WHERE user_id = ? AND service_type = 'xui'", (user_id,)
+            ).fetchall()
+            issued = {
+                host for _, host, expiry in keys
+                if (dt := time_utils.parse_iso_to_msk(expiry))
+                and time_utils.get_timestamp_ms(dt) >= target_ms
+            }
+            if not successful <= issued:
+                return False
+            target_date = time_utils.from_timestamp_ms(target_ms)
+            for key_id, host, expiry in keys:
+                if host not in targets:
+                    continue
+                current = time_utils.parse_iso_to_msk(expiry)
+                desired = max(current, target_date) if current else target_date
+                conn.execute(
+                    "UPDATE vpn_keys SET expiry_date = ?, plan_id = ? WHERE key_id = ?",
+                    (desired.isoformat(sep=" "), plan_id, key_id),
+                )
+            stored["fulfillment_deferred_hosts"] = sorted(targets - successful)
+            stored["fulfillment_entitlement_committed_at"] = _now_iso()
+            conn.execute(
+                "UPDATE transactions SET metadata = ? WHERE payment_id = ?",
+                (json.dumps(stored), payment_id),
+            )
+            conn.commit()
+            metadata.update(stored)
+            return True
+    except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError):
+        logger.exception("Failed to persist global paid entitlement")
         return False
 
 

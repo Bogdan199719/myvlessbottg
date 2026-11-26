@@ -95,6 +95,7 @@ def select_automatic_host(
     max_cpu_percent: float = 90.0,
     max_memory_percent: float = 90.0,
     max_age_seconds: int = 900,
+    preferred_host: str | None = None,
 ) -> dict | None:
     """Choose a healthy host while spreading equal-quality users deterministically.
 
@@ -114,6 +115,10 @@ def select_automatic_host(
     candidates: list[dict] = []
 
     for host_name, config in configs_by_host.items():
+        # Incident override: never silently select another host when the
+        # operator has restricted automatic selection to a verified endpoint.
+        if preferred_host and host_name != preferred_host:
+            continue
         health = health_by_host.get(host_name)
         if not health or not health.get("is_available") or not health.get(
             "xray_running"

@@ -256,7 +256,9 @@ async def check_auto_provision_refresh():
         subscription_operations=operations,
         logger=logging.getLogger(__name__),
         _provision_timeout_seconds=lambda: 10,
-        _is_host_in_failure_backoff=lambda host: False,
+        _is_provision_in_failure_backoff=lambda host: False,
+        _provision_failure_backoff={},
+        _mark_provision_failure=lambda *args: None,
         xui_api=SimpleNamespace(create_or_update_key_on_host_absolute_expiry=create),
         _host_slug=lambda h: h,
     )

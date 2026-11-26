@@ -17,21 +17,43 @@ from shop_bot.data_manager import database  # noqa: E402
 from shop_bot.utils import time_utils  # noqa: E402
 
 
-def _copy_db_to_temp() -> tuple[tempfile.TemporaryDirectory, Path]:
+def _create_test_db() -> tuple[tempfile.TemporaryDirectory, Path]:
     temp_dir = tempfile.TemporaryDirectory()
     temp_db = Path(temp_dir.name) / "users.db"
-    # The service uses WAL. Copying only users.db can omit committed schema
-    # and payments that are still in users.db-wal. Read a consistent snapshot
-    # without changing the source database.
-    source_uri = (ROOT / "users.db").resolve().as_uri() + "?mode=ro"
-    with sqlite3.connect(source_uri, uri=True) as source:
-        with sqlite3.connect(temp_db) as destination:
-            source.backup(destination)
+    # Regression checks must not depend on a live database or its credentials.
+    database.DB_FILE = temp_db
+    with sqlite3.connect(temp_db) as conn:
+        conn.execute("""CREATE TABLE transactions (
+            username TEXT, transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payment_id TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL,
+            status TEXT NOT NULL, amount_rub REAL NOT NULL, amount_currency REAL,
+            currency_name TEXT, payment_method TEXT, metadata TEXT,
+            created_date TIMESTAMP
+        )""")
+        conn.execute("""INSERT INTO transactions
+            (payment_id, user_id, status, amount_rub, metadata, created_date)
+            VALUES ('analytics-legacy-paid', 0, 'paid', 50.0, '{}',
+                    '2026-01-01T10:00:00+03:00')""")
+    # Initialize from the historical schema without paid_date.
+    database.initialize_db()
+    with sqlite3.connect(temp_db) as conn:
+        assert conn.execute(
+            "SELECT paid_date=created_date FROM transactions WHERE payment_id='analytics-legacy-paid'"
+        ).fetchone()[0] == 1
+        conn.executemany(
+            """INSERT INTO transactions
+                (payment_id, user_id, status, amount_rub, metadata, created_date, paid_date)
+                VALUES (?, 0, ?, ?, '{}', ?, ?)""",
+            [
+                ("analytics-dated-paid", "paid", 75.0, "2026-01-02T10:00:00+03:00", "2026-01-02T11:00:00+03:00"),
+                ("analytics-pending", "pending", 999.0, "2026-01-03T10:00:00+03:00", None),
+            ],
+        )
     return temp_dir, temp_db
 
 
 def main() -> int:
-    temp_dir, temp_db = _copy_db_to_temp()
+    temp_dir, temp_db = _create_test_db()
     try:
         database.DB_FILE = temp_db
         database.run_migration()
@@ -67,6 +89,7 @@ def main() -> int:
                     "SELECT COALESCE(SUM(amount_rub), 0) FROM transactions WHERE status = 'paid'"
                 ).fetchone()[0]
             )
+            assert direct_revenue == 125.0, "Pending payments must not enter revenue"
             function_revenue = database.get_paid_revenue_between()
             if abs(direct_revenue - function_revenue) > 0.01:
                 print(

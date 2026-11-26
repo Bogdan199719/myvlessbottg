@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 
 async def check_notifications(database, scheduler, time_utils):
+    from shop_bot.bot import handlers, support_handlers
     from shop_bot.utils.subscription_rules import configured_trial_days, is_trial_xui_key
     from shop_bot.webhook_server.app import _key_is_trial_for_user
 
@@ -61,10 +62,18 @@ async def check_notifications(database, scheduler, time_utils):
         with sqlite3.connect(database.DB_FILE) as conn:
             conn.execute("DELETE FROM sent_notifications")
 
-    async def run(keys, bot):
+    async def run(keys, bot, *, disabled_hosts=()):
         with (
             patch.object(scheduler.database, "get_all_keys", return_value=keys),
             patch.object(scheduler.database, "get_global_plan_ids", return_value={27}),
+            patch.object(
+                database,
+                "get_all_hosts",
+                return_value=[
+                    {"host_name": name}
+                    for name in {key["host_name"] for key in keys} - set(disabled_hosts)
+                ],
+            ),
         ):
             await scheduler.check_expiring_subscriptions(bot)
 
@@ -144,6 +153,50 @@ async def check_notifications(database, scheduler, time_utils):
         )
         await run(keys_for("trial", expiry), bot)
         bot.send_message.assert_not_awaited()
+
+        # Renewal updates the enabled servers and leaves historical keys on
+        # disabled servers untouched.
+        reset()
+        bot = SimpleNamespace(send_message=AsyncMock())
+        renewed = now + timedelta(days=30)
+        disabled_key = {
+            **keys_for("paid", expiry, count=1)[0],
+            "key_id": 4,
+            "host_name": "retired-server",
+        }
+        renewed_keys = keys_for("paid", renewed)
+        keys = [disabled_key, *renewed_keys]
+        await run(keys, bot, disabled_hosts={"retired-server"})
+        bot.send_message.assert_not_awaited()
+        await run([disabled_key], bot, disabled_hosts={"retired-server"})
+        bot.send_message.assert_not_awaited()
+        with patch.object(
+            time_utils, "get_msk_now", return_value=renewed - timedelta(minutes=30)
+        ):
+            await run(keys, bot, disabled_hosts={"retired-server"})
+        bot.send_message.assert_awaited_once()
+        assert (
+            renewed.strftime("%d.%m.%Y в %H:%M")
+            in bot.send_message.await_args.kwargs["text"]
+        )
+
+        with (
+            patch.object(
+                database,
+                "get_all_hosts",
+                return_value=[{"host_name": key["host_name"]} for key in renewed_keys],
+            ),
+            patch.object(database, "get_user_keys", return_value=keys),
+            patch.object(database, "get_global_plan_ids", return_value={27}),
+            patch.object(handlers, "get_active_paid_keys", return_value=keys),
+            patch.object(handlers, "get_global_plan_ids", return_value={27}),
+        ):
+            assert handlers.get_active_global_paid_keys(101) == renewed_keys
+            summary = await support_handlers.get_user_summary(
+                101, "synthetic-notifications"
+            )
+            assert "retired-server" not in summary
+            assert f"до {renewed:%d.%m.%Y}; серверов: 3" in summary
 
     # All onboarding stages must agree with the trial setting in both copy
     # and buttons. This checks actual Telegram message payloads.

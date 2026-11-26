@@ -30,6 +30,26 @@ def _error_text(error: Exception) -> str:
     return str(error).strip()
 
 
+def _support_delivery_failure_notice(error: Exception) -> str:
+    text = _error_text(error).lower()
+    if "bot was blocked by the user" in text:
+        reason = (
+            "Пользователь заблокировал бота поддержки. Для получения ответов "
+            "ему нужно разблокировать бота и написать ему снова. "
+            "После этого отправьте ответ повторно."
+        )
+    elif "user is deactivated" in text:
+        reason = "Аккаунт пользователя удалён или деактивирован в Telegram."
+    elif "chat not found" in text or "bot can't initiate conversation" in text:
+        reason = (
+            "Личный чат с ботом поддержки недоступен. Пользователю нужно "
+            "открыть бота поддержки и нажать /start, затем отправьте ответ повторно."
+        )
+    else:
+        reason = "Не удалось доставить сообщение пользователю. Попробуйте позже."
+    return f"❌ {reason}\nИстория сохранена в БД."
+
+
 def _is_missing_topic_error(error: Exception) -> bool:
     text = _error_text(error).lower()
     return _is_missing_topic_text(text) and isinstance(error, TelegramBadRequest)
@@ -81,14 +101,6 @@ def _format_history_message(entry: dict) -> str:
     return f"[{timestamp}] {direction}: {text}"
 
 
-def _get_enabled_xui_host_names() -> set[str]:
-    return {
-        host.get("host_name")
-        for host in database.get_all_hosts(only_enabled=True)
-        if host.get("host_name")
-    }
-
-
 def _format_host_list(host_names: list[str], limit: int = 6) -> str:
     if not host_names:
         return "нет активных хостов"
@@ -107,11 +119,16 @@ async def get_user_summary(user_id: int, username: str) -> str:
     except Exception as error:
         logger.warning("Failed to load global plan ids for support summary: %s", error)
         global_plan_ids = set()
-    enabled_xui_hosts = _get_enabled_xui_host_names()
+    enabled_xui_hosts = database.get_enabled_xui_host_names()
 
     active_global_keys = []
     active_regular_keys = []
     for key in keys:
+        if (
+            key.get("service_type", "xui") == "xui"
+            and key.get("host_name") not in enabled_xui_hosts
+        ):
+            continue
         expiry_dt = time_utils.parse_iso_to_msk(key.get("expiry_date"))
         if expiry_dt and expiry_dt > now:
             item = (key, expiry_dt)
@@ -638,8 +655,6 @@ def get_support_router() -> Router:
                 database.update_support_message_delivery(
                     message_log_id, "failed", error_text
                 )
-            await message.reply(
-                "❌ Не удалось доставить сообщение пользователю. История сохранена в БД."
-            )
+            await message.reply(_support_delivery_failure_notice(error))
 
     return support_router

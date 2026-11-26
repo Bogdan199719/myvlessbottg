@@ -15,6 +15,9 @@ def main() -> None:
     assert _build_server_remark(exact_name) == exact_name
     assert _build_server_remark("Riga Premium") == "🇱🇻 Riga Premium"
     assert _build_server_remark("France 2") == "🇫🇷 France 2"
+    for name in ("warszawa", "Warszawa", "WARSAW", "Варшава", "Польша"):
+        assert _build_server_remark(name) == f"🇵🇱 {name}"
+    assert _build_server_remark("🇵🇱 Warszawa") == "🇵🇱 Warszawa"
     assert _build_server_remark("Рига — резерв") == "🇱🇻 Рига — резерв"
     assert _build_server_remark("Cascade Main") == "🌐 Cascade Main"
     assert _build_server_remark("Riga\nPremium") == "🇱🇻 Riga Premium"

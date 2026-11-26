@@ -93,7 +93,7 @@ def main():
                         with urllib.request.urlopen('http://127.0.0.1:1488/healthz', timeout=1) as response:
                             data = json.load(response)
                         cycles = data['runtime']['cycles']
-                        names = {'payments', 'subscriptions', 'notifications'}
+                        names = {'payments', 'subscriptions', 'provisioning', 'host_health', 'notifications'}
                         if names <= cycles.keys() and all(cycles[name]['success_age_seconds'] is not None for name in names):
                             assert data['status'] == 'ok' and not data['runtime']['failed']
                             break
@@ -110,6 +110,8 @@ def main():
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     process.kill(); process.wait()
+                    raise AssertionError("Application did not stop after SIGTERM")
+                assert process.returncode == 0, f"Unclean shutdown: {process.returncode}"
             with sqlite3.connect(restored_project / 'users.db') as conn:
                 assert conn.execute("SELECT amount_rub,status FROM transactions WHERE payment_id='synthetic-paid'").fetchone() == (100, 'paid')
                 assert conn.execute('SELECT expiry_date,xui_client_uuid FROM vpn_keys').fetchone() == ('2099-01-01T00:00:00+03:00', 'synthetic-uuid')

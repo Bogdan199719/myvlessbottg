@@ -51,6 +51,8 @@ from shop_bot.data_manager.scheduler import (
     periodic_payment_check,
     periodic_notification_check,
     periodic_subscription_check,
+    periodic_provisioning_check,
+    periodic_host_health_check,
 )
 from shop_bot.data_manager import database
 from shop_bot.modules import xui_api
@@ -109,11 +111,13 @@ def _is_truthy_setting(value) -> bool:
     return str(value).strip().lower() in TRUTHY_VALUES
 
 
-async def _cancel_pending_tasks(loop: asyncio.AbstractEventLoop) -> None:
+async def _cancel_pending_tasks(
+    loop: asyncio.AbstractEventLoop, *, exclude=(),
+) -> None:
     tasks = [
         task
         for task in asyncio.all_tasks(loop)
-        if task is not asyncio.current_task(loop)
+        if task is not asyncio.current_task(loop) and task not in exclude
     ]
     if not tasks:
         return
@@ -196,17 +200,26 @@ def main():
     bot_controller = BotController()
     flask_app = create_webhook_app(bot_controller)
 
-    async def shutdown(sig: signal.Signals, loop: asyncio.AbstractEventLoop):
-        bot_controller.runtime_health.close()
-        logger.info("Received signal: %s. Shutting down...", sig.name)
-        if bot_controller.get_status()["is_running"]:
-            bot_controller.stop()
-            await asyncio.sleep(2)
-        await _cancel_pending_tasks(loop)
-        loop.stop()
-
     async def start_services():
         loop = asyncio.get_running_loop()
+        owner = asyncio.current_task()
+        shutdown_requested = asyncio.Event()
+        shutdown_started = False
+
+        async def shutdown(sig: signal.Signals, loop: asyncio.AbstractEventLoop):
+            nonlocal shutdown_started
+            if shutdown_started:
+                return
+            shutdown_started = True
+            bot_controller.runtime_health.close()
+            logger.info("Received signal: %s. Shutting down...", sig.name)
+            if bot_controller.get_status()["is_running"]:
+                bot_controller.stop()
+                await asyncio.sleep(2)
+            # Keep the asyncio.run owner alive until all workers finish.
+            await _cancel_pending_tasks(loop, exclude={owner})
+            shutdown_requested.set()
+
         bot_controller.set_loop(loop)
         flask_app.config["EVENT_LOOP"] = loop
         bot_controller.runtime_health.create_task(
@@ -284,6 +297,12 @@ def main():
             "subscriptions", periodic_subscription_check(bot_controller)
         )
         bot_controller.runtime_health.create_task(
+            "provisioning", periodic_provisioning_check(bot_controller)
+        )
+        bot_controller.runtime_health.create_task(
+            "host_health", periodic_host_health_check(bot_controller)
+        )
+        bot_controller.runtime_health.create_task(
             "payments", periodic_payment_check(bot_controller)
         )
 
@@ -294,7 +313,7 @@ def main():
             "runtime_watchdog", runtime_watchdog(bot_controller)
         )
 
-        await asyncio.Future()
+        await shutdown_requested.wait()
 
     try:
         asyncio.run(start_services())

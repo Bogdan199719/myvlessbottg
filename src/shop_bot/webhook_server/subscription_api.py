@@ -613,6 +613,9 @@ def get_subscription(token):
                 get_all_xui_host_health(),
                 token,
                 groups_by_host=selector_groups_by_host,
+                preferred_host=(
+                    get_setting("auto_selector_preferred_host") or ""
+                ).strip() or None,
                 max_cpu_percent=_number_setting(
                     "auto_selector_max_cpu_percent", 90.0, 10.0, 100.0
                 ),
@@ -716,6 +719,9 @@ def get_subscription(token):
             "Cache-Control": "no-store, private",
             "Pragma": "no-cache",
             "Referrer-Policy": "no-referrer",
+            # Client UI privacy only; keep subscription URLs and payloads compatible.
+            "Hide-Settings": "1",  # Happ: hide server configuration settings.
+            "Hide-Url": "1",  # Incy: hide subscription URL sharing/copying.
         }
 
         userinfo_parts: list[str] = []

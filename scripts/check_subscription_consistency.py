@@ -13,6 +13,7 @@ import argparse
 import json
 import sqlite3
 from collections import defaultdict
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -85,6 +86,30 @@ def _active_key_rows(conn: sqlite3.Connection) -> list[dict]:
     )
 
 
+def _coverage_by_product(rows: list[dict], global_plan_ids: set[int]) -> tuple[dict, dict]:
+    """Eligibility comes from global/trial keys; coverage includes all active XUI keys."""
+    hosts_by_user = defaultdict(set)
+    trial_users = set()
+    paid_users = set()
+    for key in rows:
+        user = (int(key["telegram_id"]), key.get("username"))
+        if key.get("host_name"):
+            hosts_by_user[user].add(key["host_name"])
+        try:
+            plan_id = int(key.get("plan_id") or 0)
+        except (TypeError, ValueError):
+            plan_id = 0
+        if plan_id == 0:
+            trial_users.add(user)
+        elif plan_id in global_plan_ids or "-global-" in str(key.get("key_email") or "").lower():
+            paid_users.add(user)
+    # The reconciler prefers paid access when both paid and trial keys exist.
+    return (
+        {user: hosts_by_user[user] for user in trial_users - paid_users},
+        {user: hosts_by_user[user] for user in paid_users},
+    )
+
+
 def _format_user(user_id: int, username: str | None, show_identities: bool) -> str:
     if show_identities:
         return f"user={user_id} @{username or '-'}"
@@ -106,7 +131,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    conn = sqlite3.connect(args.db)
+    conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=ro", uri=True)
     enabled_hosts = {
         row["host_name"]
         for row in _rows(
@@ -135,26 +160,9 @@ def main() -> int:
         for row in duplicate_urls:
             print(f"  - {_masked_host_url(row['host_url'])}: {row['hosts']}")
 
-    trial_by_user: dict[tuple[int, str | None], set[str]] = defaultdict(set)
-    paid_global_by_user: dict[tuple[int, str | None], set[str]] = defaultdict(set)
-
-    for key in _active_key_rows(conn):
-        user = (int(key["telegram_id"]), key.get("username"))
-        host_name = key.get("host_name")
-        if not host_name:
-            continue
-        try:
-            plan_id = int(key.get("plan_id") or 0)
-        except (TypeError, ValueError):
-            plan_id = 0
-
-        if plan_id == 0:
-            trial_by_user[user].add(host_name)
-            continue
-
-        key_email = str(key.get("key_email") or "").lower()
-        if plan_id in global_plan_ids or "-global-" in key_email:
-            paid_global_by_user[user].add(host_name)
+    trial_by_user, paid_global_by_user = _coverage_by_product(
+        _active_key_rows(conn), global_plan_ids
+    )
 
     issues = 0
 

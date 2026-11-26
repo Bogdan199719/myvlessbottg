@@ -141,7 +141,7 @@ COUNTRY_FLAGS = {
     "🇫🇮": ["finland", "suomi"],
     "🇨🇭": ["switzerland", "schweiz"],
     "🇦🇹": ["austria", "österreich"],
-    "🇵🇱": ["poland", "polska"],
+    "🇵🇱": ["poland", "polska", "польша", "warszawa", "warsaw", "варшава"],
     "🇨🇿": ["czech", "česká"],
     "🇭🇺": ["hungary", "magyarország"],
     "🇷🇴": ["romania", "românia"],
@@ -953,8 +953,48 @@ def _connection_strings_for_client_rows(
 
     server_remark = _build_server_remark(host_name)
 
+    # VLESS URLs share inbound transport/TLS parameters; only the UUID and
+    # client flow differ. Fetch one panel-generated URL per flow instead of
+    # making hundreds of HTTP requests (and exceeding the admin job timeout).
+    # Keep other protocols on the per-client path: their credentials and URL
+    # formats need not follow the VLESS authority layout.
+    templates = {}
+    client_flows = {}
+    if (getattr(inbound, "protocol", "") or "").lower() == "vless":
+        client_flows = {
+            (str(client.email), str(client.id)): getattr(client, "flow", "") or ""
+            for client in getattr(getattr(inbound, "settings", None), "clients", [])
+        }
+        for email, client_identifier in rows:
+            profile = client_flows.get((email, client_identifier))
+            if profile is None or profile in templates:
+                continue
+            link = _connection_string_for_client(
+                api, inbound, host_url, email, client_identifier, server_remark
+            )
+            try:
+                parsed = urlsplit(link or "")
+                valid = (
+                    parsed.scheme == "vless"
+                    and parsed.username == client_identifier
+                    and parsed.password is None
+                    and parsed.hostname
+                    and parsed.port
+                )
+            except ValueError:
+                valid = False
+            templates[profile] = parsed if valid else None
+
     def _build(row: tuple[str, str]) -> tuple[str, str | None]:
         email, client_identifier = row
+        template = templates.get(client_flows.get((email, client_identifier)))
+        if template is not None:
+            authority = template.netloc.rsplit("@", 1)[1]
+            return email, urlunsplit(
+                template._replace(
+                    netloc=f"{quote(client_identifier, safe='')}@{authority}"
+                )
+            )
         connection_string = _connection_string_for_client(
             api=api,
             inbound=inbound,
@@ -2350,10 +2390,9 @@ async def get_connection_strings_for_host(host_name: str) -> dict[str, str]:
 def _get_connection_strings_for_host_sync(host_name: str) -> dict[str, str]:
     host_db_data = get_host(host_name)
     if not host_db_data:
-        logger.error(
+        raise RuntimeError(
             f"Could not get connection strings: Host '{host_name}' not found in the database."
         )
-        return {}
 
     api, inbound = login_to_host(
         host_url=host_db_data["host_url"],
@@ -2363,10 +2402,12 @@ def _get_connection_strings_for_host_sync(host_name: str) -> dict[str, str]:
         api_token=host_db_data.get("api_token"),
     )
     if not api or not inbound:
-        return {}
+        raise RuntimeError("Could not log in or find inbound during config sync")
 
     inbound_fresh = _get_inbound_by_id_compat(api, inbound.id)
-    if not inbound_fresh or not inbound_fresh.settings.clients:
+    if not inbound_fresh:
+        raise RuntimeError("Could not refresh inbound during config sync")
+    if not inbound_fresh.settings.clients:
         return {}
 
     protocol = getattr(inbound_fresh, "protocol", "") or ""

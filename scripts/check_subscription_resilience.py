@@ -59,14 +59,14 @@ def main() -> int:
     )
     reconciler_calls = _called_names(reconciler)
     assert "create_or_update_key_on_host_absolute_expiry" in reconciler_calls
-    assert "_is_host_in_failure_backoff" in reconciler_calls
-    assert "_mark_host_failure" in reconciler_calls
+    assert "_is_provision_in_failure_backoff" in reconciler_calls
+    assert "_mark_provision_failure" in reconciler_calls
 
     periodic = next(
         node
         for node in ast.walk(scheduler_tree)
         if isinstance(node, ast.AsyncFunctionDef)
-        and node.name == "periodic_subscription_check"
+        and node.name == "periodic_provisioning_check"
     )
     assert "auto_provision_new_hosts_for_global_users" in _called_names(periodic)
 

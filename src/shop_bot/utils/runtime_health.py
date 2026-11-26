@@ -124,7 +124,10 @@ class RuntimeHealth:
             age = lambda value: None if value is None else round(max(0, now - value), 1)
             failed = []
             warnings = []
-            missing = {"heartbeat", "payments", "subscriptions", "notifications", "runtime_watchdog"} - self._tasks.keys()
+            missing = {
+                "heartbeat", "payments", "subscriptions", "provisioning",
+                "host_health", "notifications", "runtime_watchdog",
+            } - self._tasks.keys()
             if missing and not self._closing:
                 warnings.append(
                     "startup_delayed"
