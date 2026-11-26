@@ -7,6 +7,7 @@ The existing serialization check covers the unchanged production decorators.
 """
 
 import ast
+from contextlib import nullcontext
 import copy
 import logging
 import uuid
@@ -108,6 +109,7 @@ def load(panel):
         _get_raw_client_identifier_by_email=lambda api, ident, proto, email: panel.clients[
             email
         ].id,
+        _reconcile_client_write=lambda *args: nullcontext(True),
         _update_inbound_compat=forbidden,
         _set_client_enabled_state=forbidden,
         _normalize_client_traffic_state=lambda api, ident, email: panel.resets.append(

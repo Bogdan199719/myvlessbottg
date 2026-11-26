@@ -23,6 +23,8 @@ logs.txt
 *.log
 
 # Generated exports/backups
+backups/
+docker-compose.override.yml
 *.csv
 *_backup_*.json
 *backup*.json

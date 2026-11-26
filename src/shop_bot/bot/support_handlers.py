@@ -579,9 +579,11 @@ def get_support_router() -> Router:
         logger.error(
             f"Failed to route support message from user {user_id}: {error_text}"
         )
-        await message.answer(
-            "⚠️ Не удалось отправить сообщение в поддержку. Сообщение сохранено, попробуйте ещё раз позже."
-        )
+        if message_log_id:
+            reply = "⚠️ Не удалось отправить сообщение в поддержку. Сообщение сохранено, попробуйте ещё раз позже."
+        else:
+            reply = "⚠️ Сообщение не доставлено и не сохранено. Пожалуйста, попробуйте отправить его ещё раз."
+        await message.answer(reply)
 
     @support_router.message(F.message_thread_id)
     async def from_admin_to_user(message: types.Message, bot: Bot):

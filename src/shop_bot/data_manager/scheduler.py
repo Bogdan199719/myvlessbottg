@@ -2,7 +2,10 @@ from shop_bot.modules import subscription_operations
 import asyncio
 import logging
 import math
+import ssl
 import time
+import aiohttp
+import certifi
 
 from datetime import datetime
 from typing import Callable
@@ -2144,6 +2147,40 @@ async def expire_stale_unpaid_stars_payments() -> None:
         )
 
 
+async def expire_stale_unpaid_cryptobot_payments() -> None:
+    candidates = await asyncio.to_thread(database.get_cryptobot_expiration_candidates)
+    if not candidates:
+        return
+    token = await asyncio.to_thread(database.get_setting, "cryptobot_token")
+    if not token:
+        return
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.get(
+            "https://pay.crypt.bot/api/getInvoices",
+            params={"invoice_ids": ",".join(str(invoice_id) for invoice_id in candidates)},
+            headers={"Crypto-Pay-API-Token": token},
+            allow_redirects=False,
+            ssl=ssl_context,
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json()
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return
+    result = payload.get("result")
+    invoices = result.get("items", []) if isinstance(result, dict) else []
+    if not isinstance(invoices, list):
+        return
+    for invoice in invoices:
+        if not isinstance(invoice, dict) or invoice.get("status") != "expired":
+            continue
+        invoice_id = invoice.get("invoice_id")
+        if type(invoice_id) is int and invoice_id in candidates:
+            await asyncio.to_thread(
+                database.expire_confirmed_cryptobot_invoice, candidates[invoice_id], invoice_id
+            )
+
+
 async def _run_scheduler_step(controller, cycle, name, operation):
     monitor = getattr(controller, "runtime_health", None)
     if monitor:
@@ -2192,6 +2229,11 @@ async def periodic_payment_check(bot_controller: BotController) -> None:
                     step_ok = await _run_scheduler_step(
                         bot_controller, "payments", "expire_stale_unpaid_stars_payments",
                         lambda: expire_stale_unpaid_stars_payments(),
+                    )
+                    cycle_error = cycle_error or not step_ok
+                    step_ok = await _run_scheduler_step(
+                        bot_controller, "payments", "expire_stale_unpaid_cryptobot_payments",
+                        expire_stale_unpaid_cryptobot_payments,
                     )
                     cycle_error = cycle_error or not step_ok
                 else:

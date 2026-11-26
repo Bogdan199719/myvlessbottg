@@ -67,6 +67,7 @@ from shop_bot.webhook_server.restore_manager import (
 from shop_bot.data_manager.database import (
     get_all_settings,
     update_setting,
+    update_settings,
     get_all_hosts,
     get_all_xui_host_health,
     get_enforced_xui_ip_limit_user_ids,
@@ -99,6 +100,7 @@ from shop_bot.data_manager.database import (
     finalize_reserved_transaction,
     get_all_keys_with_usernames,
     update_key_connection_string,
+    can_change_host_endpoint,
     get_host,
     update_host,
     toggle_host_status,
@@ -675,6 +677,7 @@ def _reserve_pending_transaction_for_cryptobot(
     return reserve_pending_transaction(
         payment_id,
         payment_method="CryptoBot",
+        allowed_statuses=("pending", "expired"),
         expected_cryptobot_invoice_id=invoice_id,
         expected_cryptobot_amount=paid_amount,
     )
@@ -1186,7 +1189,7 @@ def create_webhook_app(bot_controller_instance):
         except Exception:
             return None
 
-    def _build_problem_users(limit: int = 10) -> list[dict]:
+    def _build_problem_users() -> list[dict]:
         users = get_all_users()
         user_by_id = {
             int(u["telegram_id"]): u for u in users if u.get("telegram_id") is not None
@@ -1236,7 +1239,7 @@ def create_webhook_app(bot_controller_instance):
             )
 
         result.sort(key=lambda x: (-x["issues_count"], x["user_id"]))
-        return result[:limit]
+        return result
 
     def _csv_response(
         rows: list[dict], filename: str, fieldnames: list[str]
@@ -2364,7 +2367,7 @@ def create_webhook_app(bot_controller_instance):
         keys_by_host = {}
         for key in all_keys:
             host_name = key.get("host_name")
-            if not host_name:
+            if not host_name or key.get("service_type", "xui") != "xui":
                 continue
             keys_by_host.setdefault(host_name, []).append(key)
 
@@ -2379,8 +2382,7 @@ def create_webhook_app(bot_controller_instance):
         semaphore = asyncio.Semaphore(XUI_MAINTENANCE_PANEL_CONCURRENCY)
 
         async def _sync_panel(group_hosts: list[dict]) -> dict[str, int]:
-            panel_updated = 0
-            panel_errors = 0
+            counts = {"updated": 0, "unchanged": 0, "unmatched": 0, "write_errors": 0, "errors": 0}
             async with semaphore:
                 # Logical hosts on one physical panel share its API and are kept
                 # sequential to avoid login/session and inbound update races.
@@ -2392,7 +2394,7 @@ def create_webhook_app(bot_controller_instance):
                             timeout=XUI_CONFIG_SYNC_HOST_TIMEOUT_SECONDS,
                         )
                     except Exception as k_e:
-                        panel_errors += 1
+                        counts["errors"] += 1
                         logger.warning(
                             f"Failed to sync host '{host_name}': {k_e!r}",
                             exc_info=True,
@@ -2400,28 +2402,31 @@ def create_webhook_app(bot_controller_instance):
                         continue
 
                     for key in keys_by_host[host_name]:
-                        email = key.get("key_email")
-                        if not email:
-                            continue
-                        conn = mapping.get(email)
-                        if conn:
-                            await asyncio.to_thread(
-                                update_key_connection_string, key["key_id"], conn
-                            )
-                            panel_updated += 1
-            return {"updated": panel_updated, "errors": panel_errors}
+                        config = mapping.get(key.get("key_email"))
+                        current_config = key.get("connection_string")
+                        if not config:
+                            counts["unmatched"] += 1
+                        elif config == current_config:
+                            counts["unchanged"] += 1
+                        elif await asyncio.to_thread(
+                            update_key_connection_string, key["key_id"], config, current_config
+                        ):
+                            counts["updated"] += 1
+                        else:
+                            counts["write_errors"] += 1
+            return counts
 
         panel_results = await asyncio.gather(
             *(_sync_panel(group) for group in host_groups.values())
         )
-        total_updated = sum(result["updated"] for result in panel_results)
-        total_errors = sum(result["errors"] for result in panel_results)
         total_hosts = sum(len(group) for group in host_groups.values())
 
         return {
-            "updated": total_updated,
             "hosts_checked": total_hosts,
-            "errors": total_errors,
+            **{
+                key: sum(result[key] for result in panel_results)
+                for key in ("updated", "unchanged", "unmatched", "write_errors", "errors")
+            },
         }
 
     async def _fix_clients_job() -> dict:
@@ -2481,7 +2486,7 @@ def create_webhook_app(bot_controller_instance):
             requested_period if requested_period in {"1", "7", "30", "all"} else "30"
         )
         period_days = None if selected_period == "all" else int(selected_period)
-        problem_users = _build_problem_users(limit=10)
+        problem_users = _build_problem_users()
         stats = {
             "user_count": get_user_count(),
             "total_keys": get_total_keys_count(),
@@ -2512,7 +2517,7 @@ def create_webhook_app(bot_controller_instance):
         return render_template(
             "dashboard.html",
             stats=stats,
-            problem_users=problem_users,
+            problem_users=problem_users[:10],
             analytics=analytics,
             profit=profit,
             transactions=transactions,
@@ -2527,10 +2532,48 @@ def create_webhook_app(bot_controller_instance):
     def update_profit_settings_route():
         tax_percent = _parse_percent_value(request.form.get("vlad_tax_percent"), 9.0)
         server_cost = _parse_money_value(request.form.get("server_cost_rub"), 0.0)
-        update_setting("profit_vlad_tax_percent", str(tax_percent))
-        update_setting("profit_server_cost_rub", str(server_cost))
-        flash("Настройки дележа прибыли сохранены.", "success")
+        if update_settings({
+            "profit_vlad_tax_percent": str(tax_percent),
+            "profit_server_cost_rub": str(server_cost),
+        }):
+            flash("Настройки дележа прибыли сохранены.", "success")
+        else:
+            flash("Не удалось сохранить настройки распределения прибыли.", "danger")
         return redirect(request.referrer or url_for("dashboard_page"))
+
+    def _save_profit_period(period_start, period_end, settings, note, distribution_id=None):
+        try:
+            with sqlite3.connect(DB_FILE) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if has_profit_distribution_overlap(
+                    period_start, period_end, distribution_id, connection=conn
+                ):
+                    return "overlap"
+                revenue = get_paid_revenue_between(period_start, period_end, connection=conn)
+                calculated = _calculate_partner_profit(revenue, settings)
+                values = {
+                    "period_start": period_start,
+                    "period_end": period_end,
+                    "note": note,
+                    "connection": conn,
+                    **{
+                        key: calculated[key]
+                        for key in (
+                            "revenue_rub", "bogdan_share_percent", "vlad_share_percent",
+                            "vlad_tax_percent", "server_cost_rub", "bogdan_profit_rub",
+                            "vlad_gross_rub", "vlad_tax_rub", "vlad_net_rub",
+                        )
+                    },
+                }
+                saved = (
+                    create_profit_distribution(**values)
+                    if distribution_id is None
+                    else update_profit_distribution(distribution_id, **values)
+                )
+                return "saved" if saved else "not_saved"
+        except sqlite3.Error:
+            logger.exception("Could not save partner distribution")
+            return "error"
 
     @flask_app.route("/dashboard/profit-distributions/create", methods=["POST"])
     @login_required
@@ -2590,36 +2633,17 @@ def create_webhook_app(bot_controller_instance):
             flash("Дата начала периода должна быть раньше даты окончания.", "warning")
             return redirect(request.referrer or url_for("dashboard_page"))
 
-        if has_profit_distribution_overlap(period_start, period_end):
-            flash(
-                "Этот период пересекается с уже зафиксированной выплатой. Выберите другой период или отмените старую фиксацию.",
-                "warning",
-            )
-            return redirect(request.referrer or url_for("dashboard_page"))
-
-        revenue = get_paid_revenue_between(period_start, period_end)
-        # The default is only a convenience for the next close.  The amount is
-        # captured in this period's immutable calculation, not inferred later.
         settings["server_cost_rub"] = _parse_money_value(
             request.form.get("server_cost_rub"), settings["server_cost_rub"]
         )
-        calculated = _calculate_partner_profit(revenue, settings)
-        distribution_id = create_profit_distribution(
-            period_start=period_start,
-            period_end=period_end,
-            revenue_rub=calculated["revenue_rub"],
-            bogdan_share_percent=calculated["bogdan_share_percent"],
-            vlad_share_percent=calculated["vlad_share_percent"],
-            vlad_tax_percent=calculated["vlad_tax_percent"],
-            server_cost_rub=calculated["server_cost_rub"],
-            bogdan_profit_rub=calculated["bogdan_profit_rub"],
-            vlad_gross_rub=calculated["vlad_gross_rub"],
-            vlad_tax_rub=calculated["vlad_tax_rub"],
-            vlad_net_rub=calculated["vlad_net_rub"],
-            note=(request.form.get("note") or "").strip() or None,
+        outcome = _save_profit_period(
+            period_start, period_end, settings,
+            (request.form.get("note") or "").strip() or None,
         )
-        if distribution_id:
+        if outcome == "saved":
             flash("Распределение прибыли зафиксировано в истории.", "success")
+        elif outcome == "overlap":
+            flash("Этот период пересекается с уже зафиксированной выплатой.", "warning")
         else:
             flash("Не удалось зафиксировать распределение прибыли.", "danger")
         return redirect(request.referrer or url_for("dashboard_page"))
@@ -2630,32 +2654,6 @@ def create_webhook_app(bot_controller_instance):
     )
     @login_required
     def update_profit_distribution_route(distribution_id: int):
-        try:
-            with sqlite3.connect(DB_FILE) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT status FROM profit_distributions WHERE distribution_id = ?",
-                    (distribution_id,),
-                )
-                row = cursor.fetchone()
-            if not row:
-                flash("Запись распределения не найдена.", "warning")
-                return redirect(request.referrer or url_for("dashboard_page"))
-            if row[0] != "active":
-                flash(
-                    "Можно редактировать только активную фиксацию. Выплаченную или отменённую запись сначала нельзя менять.",
-                    "warning",
-                )
-                return redirect(request.referrer or url_for("dashboard_page"))
-        except sqlite3.Error as e:
-            logger.error(
-                "Failed to read profit distribution %s before update: %s",
-                distribution_id,
-                e,
-            )
-            flash("Не удалось проверить запись распределения.", "danger")
-            return redirect(request.referrer or url_for("dashboard_page"))
-
         settings = {
             "bogdan_share_percent": _parse_percent_value(
                 request.form.get("bogdan_share_percent"), 40.0
@@ -2688,42 +2686,18 @@ def create_webhook_app(bot_controller_instance):
             flash("Дата начала периода должна быть раньше даты окончания.", "warning")
             return redirect(request.referrer or url_for("dashboard_page"))
 
-        if has_profit_distribution_overlap(
-            period_start, period_end, exclude_distribution_id=distribution_id
-        ):
-            flash(
-                "После правки период пересекается с другой фиксацией. Изменения не сохранены.",
-                "warning",
-            )
-            return redirect(request.referrer or url_for("dashboard_page"))
-
-        # Revenue is always rebuilt from the paid transaction journal.  Manual
-        # entry here made a "closed" period impossible to reconcile later.
-        revenue = get_paid_revenue_between(period_start, period_end)
-        calculated = _calculate_partner_profit(revenue, settings)
-        ok = update_profit_distribution(
-            distribution_id,
-            period_start=period_start,
-            period_end=period_end,
-            revenue_rub=calculated["revenue_rub"],
-            bogdan_share_percent=calculated["bogdan_share_percent"],
-            vlad_share_percent=calculated["vlad_share_percent"],
-            vlad_tax_percent=calculated["vlad_tax_percent"],
-            server_cost_rub=calculated["server_cost_rub"],
-            bogdan_profit_rub=calculated["bogdan_profit_rub"],
-            vlad_gross_rub=calculated["vlad_gross_rub"],
-            vlad_tax_rub=calculated["vlad_tax_rub"],
-            vlad_net_rub=calculated["vlad_net_rub"],
-            note=(request.form.get("note") or "").strip() or None,
+        outcome = _save_profit_period(
+            period_start, period_end, settings,
+            (request.form.get("note") or "").strip() or None, distribution_id,
         )
-        flash(
-            (
-                "Запись распределения обновлена."
-                if ok
-                else "Запись распределения не найдена."
-            ),
-            "success" if ok else "warning",
-        )
+        if outcome == "saved":
+            flash("Запись распределения обновлена.", "success")
+        elif outcome == "overlap":
+            flash("После правки период пересекается с другой фиксацией.", "warning")
+        elif outcome == "not_saved":
+            flash("Редактировать можно только активную запись распределения.", "warning")
+        else:
+            flash("Не удалось обновить распределение прибыли.", "danger")
         return redirect(request.referrer or url_for("dashboard_page"))
 
     @flask_app.route(
@@ -3718,15 +3692,14 @@ def create_webhook_app(bot_controller_instance):
             async def _sync_all_keys_wrapper():
                 try:
                     result = await _sync_keys_job()
-                    has_errors = result["errors"] > 0
+                    has_errors = any(result[key] for key in ("errors", "unmatched", "write_errors"))
                     _set_task_status(
                         "sync_configs",
                         "error" if has_errors else "success",
-                        (
-                            f"Завершено с ошибками: {result['errors']} хост(а)"
-                            if has_errors
-                            else f"Готово: обновлено {result['updated']} ключей"
-                        ),
+                        f"Обновлено {result['updated']}, без изменений {result['unchanged']}, "
+                        f"без соответствия {result['unmatched']}, "
+                        f"ошибок сохранения {result['write_errors']}, "
+                        f"ошибок панелей {result['errors']}.",
                         details=result,
                     )
                     logger.info(f"Sync keys completed: {result}")
@@ -3960,13 +3933,12 @@ def create_webhook_app(bot_controller_instance):
                 )
                 return redirect(url_for("settings_page"))
 
-            if "panel_password" in request.form and request.form.get("panel_password"):
-                update_setting(
-                    "panel_password",
-                    generate_password_hash(request.form.get("panel_password")),
-                )
+            changes = {}
+            password = request.form.get("panel_password")
+            if password:
+                changes["panel_password"] = generate_password_hash(password)
 
-            for checkbox_key in [
+            checkbox_keys = (
                 "force_subscription",
                 "show_about_menu_item",
                 "sbp_enabled",
@@ -3983,31 +3955,14 @@ def create_webhook_app(bot_controller_instance):
                 "happ_routing_enabled",
                 "auto_selector_enabled",
                 "ip_limit_enabled",
-            ]:
+            )
+            for checkbox_key in checkbox_keys:
                 values = request.form.getlist(checkbox_key)
                 value = values[-1] if values else "false"
-                update_setting(checkbox_key, "true" if value == "true" else "false")
+                changes[checkbox_key] = "true" if value == "true" else "false"
 
             for key in ALL_SETTINGS_KEYS:
-                if key in [
-                    "panel_password",
-                    "force_subscription",
-                    "show_about_menu_item",
-                    "sbp_enabled",
-                    "trial_enabled",
-                    "enable_referrals",
-                    "p2p_enabled",
-                    "stars_enabled",
-                    "yookassa_enabled",
-                    "cryptobot_enabled",
-                    "enable_admin_payment_notifications",
-                    "enable_admin_trial_notifications",
-                    "email_prompt_enabled",
-                    "enable_promo_codes",
-                    "happ_routing_enabled",
-                    "auto_selector_enabled",
-                    "ip_limit_enabled",
-                ]:
+                if key == "panel_password" or key in checkbox_keys:
                     continue
                 value = request.form.get(key)
                 if value is not None:
@@ -4015,8 +3970,11 @@ def create_webhook_app(bot_controller_instance):
                         value = admin_ids_value
                     if key in SECRET_SETTINGS_KEYS and not value.strip():
                         continue
-                    update_setting(key, value)
+                    changes[key] = value
 
+            if not update_settings(changes):
+                flash("Не удалось сохранить настройки. Изменения не применены.", "danger")
+                return redirect(url_for("settings_page"))
             flash("Настройки успешно сохранены!", "success")
             return redirect(url_for("settings_page"))
 
@@ -4997,6 +4955,14 @@ def create_webhook_app(bot_controller_instance):
             return redirect(url_for("edit_host_page", host_name=old_host_name))
 
         current_host = get_host(old_host_name)
+        if not can_change_host_endpoint(old_host_name, host_url, inbound):
+            flash(
+                "Изменить адрес или inbound существующей локации с действующими "
+                "ключами нельзя. Добавьте новую локацию и проверьте выдачу ключей "
+                "перед отключением старой.",
+                "warning",
+            )
+            return redirect(url_for("edit_host_page", host_name=old_host_name))
         preflight_password = host_pass or (
             current_host.get("host_pass") if current_host else ""
         )
@@ -5067,7 +5033,8 @@ def create_webhook_app(bot_controller_instance):
     def delete_host_route(host_name):
         if not delete_host(host_name):
             flash(
-                "Хост не удалось удалить из локальной базы. Проверьте логи.",
+                "Не удалось удалить локацию. Проверьте, что у её действующих "
+                "ключей есть рабочая замена с сохранённым сроком доступа.",
                 "danger",
             )
             return redirect(url_for("settings_page"))

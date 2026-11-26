@@ -18,9 +18,9 @@ def main() -> int:
         encoding="utf-8"
     )
     required_fragments = (
-        "Revenue is always rebuilt from the paid transaction journal.",
-        "revenue = get_paid_revenue_between(period_start, period_end)",
-        'revenue_rub=calculated["revenue_rub"]',
+        'conn.execute("BEGIN IMMEDIATE")',
+        "revenue = get_paid_revenue_between(period_start, period_end, connection=conn)",
+        "calculated = _calculate_partner_profit(revenue, settings)",
         "Invalid partner shares in settings",
         "vlad_net = profit_pool - bogdan_profit",
     )

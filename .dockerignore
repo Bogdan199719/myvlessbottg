@@ -1,4 +1,6 @@
 .git
+backups/
+docker-compose.override.yml
 .venv
 venv
 env

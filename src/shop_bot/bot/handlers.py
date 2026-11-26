@@ -62,7 +62,8 @@ from shop_bot.data_manager.database import (
     finalize_reserved_transaction,
     mark_pending_transaction_status,
     get_all_users,
-    set_referral_balance,
+    open_referral_withdrawal,
+    resolve_referral_withdrawal,
     DB_FILE,
     get_user_paid_keys,
     get_user_trial_keys,
@@ -741,26 +742,6 @@ def _stars_complete_transaction(
         return metadata
     except Exception as e:
         logger.error(f"Stars: Failed to complete transaction {payment_id}: {e}")
-        return None
-
-
-def _extract_withdraw_command_user_id(
-    message_text: str | None, command_name: str
-) -> int | None:
-    if not message_text:
-        return None
-
-    match = re.match(
-        rf"^/{re.escape(command_name)}_(\d+)(?:@\w+)?$",
-        message_text.strip(),
-        re.IGNORECASE,
-    )
-    if not match:
-        return None
-
-    try:
-        return int(match.group(1))
-    except (TypeError, ValueError):
         return None
 
 
@@ -1514,17 +1495,10 @@ def get_user_router() -> Router:
     @registration_required
     async def process_withdraw_details(message: types.Message, state: FSMContext):
         user_id = message.from_user.id
-        user = get_user(user_id)
-        balance = user.get("referral_balance", 0)
         details = (message.text or "").strip()
         if not details:
             await message.answer("❌ Отправьте реквизиты текстовым сообщением.")
             return
-        if balance < 100:
-            await message.answer("❌ Ваш баланс менее 100 руб. Вывод недоступен.")
-            await state.clear()
-            return
-
         admin_ids = _get_admin_ids()
         if not admin_ids:
             await message.answer(
@@ -1532,13 +1506,24 @@ def get_user_router() -> Router:
             )
             await state.clear()
             return
+        status, withdrawal = await asyncio.to_thread(open_referral_withdrawal, user_id)
+        if status == "insufficient":
+            await message.answer("❌ Ваш баланс менее 100 руб. Вывод недоступен.")
+            await state.clear()
+            return
+        if withdrawal is None:
+            await message.answer("❌ Не удалось сохранить заявку. Повторите отправку реквизитов.")
+            return
+        request_id = withdrawal["request_id"]
+        amount = withdrawal["amount_kopecks"] / 100
+        user = get_user(user_id) or {}
         text = (
-            f"💸 <b>Заявка на вывод реферальных средств</b>\n"
+            f"💸 <b>Заявка №{request_id} на вывод реферальных средств</b>\n"
             f"👤 Пользователь: @{html.quote(str(user.get('username') or 'N/A'))} "
             f"(ID: <code>{user_id}</code>)\n"
-            f"💰 Сумма: <b>{balance:.2f} RUB</b>\n"
+            f"💰 Сумма: <b>{amount:.2f} RUB</b>\n"
             f"📄 Реквизиты: <code>{html.quote(details)}</code>\n\n"
-            f"/approve_withdraw_{user_id} /decline_withdraw_{user_id}"
+            f"/withdraw_yes_{request_id} /withdraw_no_{request_id}"
         )
         sent_count = await _send_to_admins(message.bot, text, parse_mode="HTML")
         if sent_count:
@@ -1547,57 +1532,51 @@ def get_user_router() -> Router:
             )
         else:
             await message.answer(
-                "❌ Не удалось доставить заявку администратору. "
-                "Пожалуйста, обратитесь в поддержку."
+                "❌ Заявка сохранена, но уведомление администратору не подтверждено. "
+                "Отправьте реквизиты ещё раз: сумма и номер заявки сохранятся."
             )
+            return
         await state.clear()
 
-    @user_router.message(F.text.regexp(r"^/approve_withdraw_\d+(?:@\w+)?$"))
-    async def approve_withdraw_handler(message: types.Message):
+    @user_router.message(F.text.regexp(r"^/withdraw_(?:yes|no)_[0-9]{1,18}(?:@\w+)?$"))
+    async def decide_withdrawal_handler(message: types.Message):
         if not _is_admin(message.from_user.id):
             return
+        _, decision, request_number = message.text.split("@", 1)[0].split("_")
+        request_id = int(request_number)
+        status, withdrawal = await asyncio.to_thread(
+            resolve_referral_withdrawal, request_id, decision == "yes"
+        )
+        if withdrawal is None:
+            replies = {
+                "missing": "Заявка не найдена.",
+                "decided": "Заявка уже обработана.",
+                "insufficient": "На балансе недостаточно средств для этой заявки.",
+                "error": "Не удалось обработать заявку. Попробуйте снова.",
+            }
+            await message.answer(replies[status])
+            return
+        user_id = withdrawal["user_id"]
+        amount = withdrawal["amount_kopecks"] / 100
+        if status == "approved":
+            await message.answer(f"✅ Заявка №{request_id} на {amount:.2f} RUB одобрена.")
+            reply = f"✅ Ваша заявка на вывод {amount:.2f} RUB одобрена. Деньги будут переведены в ближайшее время."
+        else:
+            await message.answer(f"❌ Заявка №{request_id} отклонена.")
+            reply = "❌ Ваша заявка на вывод отклонена. Проверьте реквизиты и попробуйте снова."
         try:
-            user_id = _extract_withdraw_command_user_id(
-                message.text, "approve_withdraw"
-            )
-            if user_id is None:
-                await message.answer("Неверный формат команды.")
-                return
-            user = get_user(user_id)
-            balance = user.get("referral_balance", 0)
-            if balance < 100:
-                await message.answer("Баланс пользователя менее 100 руб.")
-                return
-            set_referral_balance(user_id, 0)
-            # referral_balance_all — lifetime-счётчик, не сбрасывается при выводе
-            await message.answer(
-                f"✅ Выплата {balance:.2f} RUB пользователю {user_id} подтверждена."
-            )
-            await message.bot.send_message(
-                user_id,
-                f"✅ Ваша заявка на вывод {balance:.2f} RUB одобрена. Деньги будут переведены в ближайшее время.",
-            )
-        except Exception as e:
-            await message.answer(f"Ошибка: {e}")
+            await message.bot.send_message(user_id, reply)
+        except Exception:
+            logger.warning("Could not notify the user about withdrawal %s", request_id)
+            await message.answer("Решение сохранено, но отправить уведомление пользователю не удалось.")
 
-    @user_router.message(F.text.regexp(r"^/decline_withdraw_\d+(?:@\w+)?$"))
-    async def decline_withdraw_handler(message: types.Message):
-        if not _is_admin(message.from_user.id):
-            return
-        try:
-            user_id = _extract_withdraw_command_user_id(
-                message.text, "decline_withdraw"
+    @user_router.message(F.text.regexp(r"^/(?:approve|decline)_withdraw_\d+(?:@\w+)?$"))
+    async def legacy_withdrawal_command(message: types.Message):
+        if _is_admin(message.from_user.id):
+            await message.answer(
+                "У этой старой заявки нет сохранённой суммы. Сверьте её вручную "
+                "или попросите пользователя создать новую заявку."
             )
-            if user_id is None:
-                await message.answer("Неверный формат команды.")
-                return
-            await message.answer(f"❌ Заявка пользователя {user_id} отклонена.")
-            await message.bot.send_message(
-                user_id,
-                "❌ Ваша заявка на вывод отклонена. Проверьте корректность реквизитов и попробуйте снова.",
-            )
-        except Exception as e:
-            await message.answer(f"Ошибка: {e}")
 
     @user_router.callback_query(F.data == "show_about")
     @registration_required
@@ -4827,7 +4806,7 @@ async def process_successful_payment(bot: Bot, metadata: dict) -> bool:
         )
         provider_payment_id = metadata.get("provider_payment_id")
         if provider_payment_id and not update_reserved_transaction_metadata(
-            str(provider_payment_id), metadata
+            str(provider_payment_id), metadata, days_to_add if host_name == "ALL" else None
         ):
             logger.error(
                 "Could not persist fulfillment target for payment %s.",
@@ -4838,6 +4817,8 @@ async def process_successful_payment(bot: Bot, metadata: dict) -> bool:
                 "Я повторю попытку автоматически."
             )
             return False
+        if provider_payment_id and host_name == "ALL":
+            target_expiry_ms = int(metadata.get("fulfillment_target_expiry_ms") or target_expiry_ms)
         results, primary_key_id = await _execute_payment_for_hosts(
             user_id=user_id,
             purchase_host_name=host_name,

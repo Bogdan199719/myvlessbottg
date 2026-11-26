@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from shop_bot.utils import time_utils
 import logging
@@ -384,6 +385,21 @@ def initialize_db():
                     submitted INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS referral_withdrawals (
+                    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    amount_kopecks INTEGER NOT NULL CHECK (amount_kopecks >= 10000),
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'approved', 'declined')),
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                )
+            """)
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_referral_withdrawals_pending_user
+                ON referral_withdrawals(user_id) WHERE status = 'pending'
             """)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS promo_codes (
@@ -1113,6 +1129,37 @@ def create_host(
         return False
 
 
+def _host_endpoint_update_allowed(
+    conn: sqlite3.Connection, name: str, url: str, inbound: int
+) -> bool:
+    host = conn.execute(
+        "SELECT host_url, host_inbound_id FROM xui_hosts WHERE host_name = ?", (name,)
+    ).fetchone()
+    if host is None:
+        return False
+    if str(host[0] or "").rstrip("/") == url.rstrip("/") and host[1] == inbound:
+        return True
+    active_key = conn.execute(
+        """
+        SELECT 1 FROM vpn_keys
+        WHERE host_name = ? AND COALESCE(service_type, 'xui') = 'xui'
+          AND julianday(expiry_date) > julianday('now')
+        LIMIT 1
+        """,
+        (name,),
+    ).fetchone()
+    return active_key is None
+
+
+def can_change_host_endpoint(name: str, url: str, inbound: int) -> bool:
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            return _host_endpoint_update_allowed(conn, name, url, inbound)
+    except sqlite3.Error:
+        logger.exception("Could not check VPN host replacement")
+        return False
+
+
 def update_host(
     old_name: str,
     new_name: str,
@@ -1124,11 +1171,11 @@ def update_host(
 ) -> bool:
     try:
         with sqlite3.connect(DB_FILE) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM xui_hosts WHERE host_name = ?", (old_name,))
-            if not cursor.fetchone():
-                logging.warning(f"Host '{old_name}' not found for update.")
+            conn.execute("BEGIN IMMEDIATE")
+            if not _host_endpoint_update_allowed(conn, old_name, url, inbound):
+                logger.warning("VPN host missing or endpoint has active keys: %s", old_name)
                 return False
+            cursor = conn.cursor()
 
             if old_name != new_name:
                 cursor.execute(
@@ -1226,6 +1273,29 @@ def toggle_host_status(host_name: str, is_enabled: bool):
 def delete_host(host_name: str) -> bool:
     try:
         with sqlite3.connect(DB_FILE) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            without_replacement = conn.execute(
+                """
+                SELECT 1 FROM vpn_keys AS original
+                WHERE original.host_name = ?
+                  AND COALESCE(original.service_type, 'xui') = 'xui'
+                  AND julianday(original.expiry_date) > julianday('now')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM vpn_keys AS replacement
+                    JOIN xui_hosts AS host ON host.host_name = replacement.host_name
+                    WHERE replacement.user_id = original.user_id
+                      AND replacement.host_name != original.host_name
+                      AND COALESCE(replacement.service_type, 'xui') = 'xui'
+                      AND julianday(replacement.expiry_date) >= julianday(original.expiry_date)
+                      AND NULLIF(TRIM(replacement.connection_string), '') IS NOT NULL
+                      AND host.is_enabled = 1
+                  )
+                LIMIT 1
+                """,
+                (host_name,),
+            ).fetchone()
+            if without_replacement:
+                return False
             cursor = conn.cursor()
             host_slug = _host_slug(host_name)
             cursor.execute(
@@ -2501,18 +2571,24 @@ def get_all_settings() -> dict:
     return settings
 
 
-def update_setting(key: str, value: str):
+def update_settings(values: dict[str, str]) -> bool:
     try:
         with sqlite3.connect(DB_FILE) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
+            cursor = conn.executemany(
                 "INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)",
-                (key, value),
+                values.items(),
             )
-            conn.commit()
-            logging.info(f"Setting '{key}' updated.")
-    except sqlite3.Error as e:
-        logging.error(f"Failed to update setting '{key}': {e}")
+            if cursor.rowcount != len(values):
+                raise sqlite3.IntegrityError("One or more settings were not written")
+        return True
+    except sqlite3.Error:
+        logger.exception("Could not save settings")
+        return False
+
+
+def update_setting(key: str, value: str):
+    if update_settings({key: value}):
+        logger.info("Setting '%s' updated.", key)
 
 
 def set_setting(key: str, value: str):
@@ -2520,7 +2596,8 @@ def set_setting(key: str, value: str):
 
 
 def get_paid_revenue_between(
-    start_at: str | None = None, end_at: str | None = None
+    start_at: str | None = None, end_at: str | None = None,
+    *, connection: sqlite3.Connection | None = None,
 ) -> float:
     query = "SELECT SUM(amount_rub) FROM transactions WHERE status = 'paid'"
     params: list[str] = []
@@ -2532,11 +2609,13 @@ def get_paid_revenue_between(
         params.append(_local_datetime_text(end_at))
 
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with (nullcontext(connection) if connection is not None else sqlite3.connect(DB_FILE)) as conn:
             cursor = conn.cursor()
             cursor.execute(query, tuple(params))
             return float(cursor.fetchone()[0] or 0.0)
     except sqlite3.Error as e:
+        if connection is not None:
+            raise
         logging.error(f"Failed to get paid revenue between dates: {e}")
         return 0.0
 
@@ -2576,10 +2655,15 @@ def create_profit_distribution(
     vlad_tax_rub: float,
     vlad_net_rub: float,
     note: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> int | None:
     now = _now_iso()
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with (nullcontext(connection) if connection is not None else sqlite3.connect(DB_FILE)) as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
+            if has_profit_distribution_overlap(period_start, period_end, connection=conn):
+                return None
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -2608,9 +2692,10 @@ def create_profit_distribution(
                     now,
                 ),
             )
-            conn.commit()
-            return int(cursor.lastrowid)
+            return int(cursor.lastrowid) if cursor.rowcount == 1 else None
     except sqlite3.Error as e:
+        if connection is not None:
+            raise
         logging.error(f"Failed to create profit distribution: {e}")
         return None
 
@@ -2657,7 +2742,8 @@ def get_last_active_profit_distribution() -> dict | None:
 
 
 def has_profit_distribution_overlap(
-    period_start: str | None, period_end: str, exclude_distribution_id: int | None = None
+    period_start: str | None, period_end: str, exclude_distribution_id: int | None = None,
+    *, connection: sqlite3.Connection | None = None,
 ) -> bool:
     query = """
         SELECT 1
@@ -2676,11 +2762,13 @@ def has_profit_distribution_overlap(
     query += " LIMIT 1"
 
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with (nullcontext(connection) if connection is not None else sqlite3.connect(DB_FILE)) as conn:
             cursor = conn.cursor()
             cursor.execute(query, tuple(params))
             return cursor.fetchone() is not None
     except sqlite3.Error as e:
+        if connection is not None:
+            raise
         logging.error(f"Failed to check profit distribution overlap: {e}")
         return True
 
@@ -2700,9 +2788,16 @@ def update_profit_distribution(
     vlad_tax_rub: float,
     vlad_net_rub: float,
     note: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> bool:
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with (nullcontext(connection) if connection is not None else sqlite3.connect(DB_FILE)) as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
+            if has_profit_distribution_overlap(
+                period_start, period_end, exclude_distribution_id=distribution_id, connection=conn
+            ):
+                return False
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -2720,7 +2815,7 @@ def update_profit_distribution(
                     vlad_net_rub = ?,
                     note = ?,
                     updated_at = ?
-                WHERE distribution_id = ?
+                WHERE distribution_id = ? AND status = 'active'
                 """,
                 (
                     period_start,
@@ -2739,9 +2834,10 @@ def update_profit_distribution(
                     distribution_id,
                 ),
             )
-            conn.commit()
             return cursor.rowcount > 0
     except sqlite3.Error as e:
+        if connection is not None:
+            raise
         logging.error(f"Failed to update profit distribution {distribution_id}: {e}")
         return False
 
@@ -3038,6 +3134,81 @@ def set_referral_balance(user_id: int, value: float):
             conn.commit()
     except sqlite3.Error as e:
         logging.error(f"Failed to set referral balance for user {user_id}: {e}")
+
+
+def open_referral_withdrawal(user_id: int) -> tuple[str, dict | None]:
+    """Return the same amount and request when delivery into Telegram is retried."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute(
+                """
+                SELECT request_id, amount_kopecks FROM referral_withdrawals
+                WHERE user_id = ? AND status = 'pending'
+                """,
+                (user_id,),
+            ).fetchone()
+            if pending is not None:
+                return "pending", dict(pending)
+            row = conn.execute(
+                "SELECT CAST(ROUND(referral_balance * 100) AS INTEGER) FROM users WHERE telegram_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or (row[0] or 0) < 10000:
+                return "insufficient", None
+            amount = row[0]
+            cursor = conn.execute(
+                "INSERT INTO referral_withdrawals(user_id, amount_kopecks, created_at) VALUES (?, ?, ?)",
+                (user_id, amount, _now_iso()),
+            )
+            return "pending", {"request_id": cursor.lastrowid, "amount_kopecks": amount}
+    except sqlite3.Error:
+        logger.exception("Could not save referral withdrawal")
+        return "error", None
+
+
+def resolve_referral_withdrawal(
+    request_id: int, approve: bool
+) -> tuple[str, dict | None]:
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            request = conn.execute(
+                "SELECT * FROM referral_withdrawals WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if request is None:
+                return "missing", None
+            if request["status"] != "pending":
+                return "decided", None
+            if approve:
+                amount = request["amount_kopecks"]
+                debit = conn.execute(
+                    """
+                    UPDATE users
+                    SET referral_balance = (ROUND(referral_balance * 100) - ?) / 100.0
+                    WHERE telegram_id = ? AND ROUND(referral_balance * 100) >= ?
+                    """,
+                    (amount, request["user_id"], amount),
+                )
+                if debit.rowcount != 1:
+                    return "insufficient", None
+            status = "approved" if approve else "declined"
+            result = conn.execute(
+                """
+                UPDATE referral_withdrawals SET status = ?, decided_at = ?
+                WHERE request_id = ? AND status = 'pending'
+                """,
+                (status, _now_iso(), request_id),
+            )
+            if result.rowcount != 1:
+                raise sqlite3.IntegrityError("Could not update withdrawal state")
+            return status, dict(request)
+    except sqlite3.Error:
+        logger.exception("Could not resolve referral withdrawal")
+        return "error", None
 
 
 def set_referral_balance_all(user_id: int, value: float):
@@ -3507,6 +3678,10 @@ def reserve_pending_transaction(
                         or not _cryptobot_amount_matches(binding_metadata, expected_cryptobot_amount)
                         or _cryptobot_invoice_used_elsewhere(conn, payment_id, expected_cryptobot_invoice_id)):
                     return None
+                if row["status"] == "expired" and binding_metadata.get(
+                    "cryptobot_expiration_confirmed"
+                ) is not True:
+                    return None
             if require_paid_confirmation:
                 try:
                     confirmation_metadata = json.loads(metadata_raw or "{}")
@@ -3730,7 +3905,44 @@ def is_reserved_transaction_fulfillment_allowed(payment_id: str, metadata: dict)
         return False
 
 
-def update_reserved_transaction_metadata(payment_id: str, metadata: dict) -> bool:
+def _reserve_global_payment_target(
+    conn: sqlite3.Connection, payment_id: str, stored: dict, metadata: dict, days: int
+) -> int:
+    if _valid_recovery_target(stored):
+        return int(stored["fulfillment_target_expiry_ms"])
+
+    target = int(metadata["fulfillment_target_expiry_ms"])
+    # A finalized order is reflected in local keys. An order still waiting for
+    # its first working panel is represented by its saved fulfillment target.
+    rows = conn.execute(
+        """
+        SELECT payment_id, metadata FROM transactions
+        WHERE user_id = (SELECT user_id FROM transactions WHERE payment_id = ?)
+          AND payment_id != ? AND status IN ('pending', 'processing')
+        """,
+        (payment_id, payment_id),
+    )
+    for other_payment_id, raw_metadata in rows:
+        try:
+            other = json.loads(raw_metadata or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(other, dict)
+            and other.get("provider_payment_id") == other_payment_id
+            and other.get("host_name") == "ALL"
+            and other.get("service_type", "xui") == "xui"
+            and _valid_recovery_target(other)
+        ):
+            target = max(
+                target, int(other["fulfillment_target_expiry_ms"]) + days * 86_400_000
+            )
+    return target
+
+
+def update_reserved_transaction_metadata(
+    payment_id: str, metadata: dict, global_term_days: int | None = None
+) -> bool:
     """Persist resumable fulfillment state while a transaction is processing."""
     try:
         with sqlite3.connect(DB_FILE) as conn:
@@ -3741,6 +3953,12 @@ def update_reserved_transaction_metadata(payment_id: str, metadata: dict) -> boo
             if stored is None:
                 return False
             metadata_to_store = dict(metadata)
+            if global_term_days is not None:
+                metadata_to_store["fulfillment_target_expiry_ms"] = (
+                    _reserve_global_payment_target(
+                        conn, payment_id, stored, metadata, global_term_days
+                    )
+                )
             _preserve_cryptobot_binding(stored, metadata_to_store)
             if (
                 "payment_confirmation_verified" in stored
@@ -3762,8 +3980,14 @@ def update_reserved_transaction_metadata(payment_id: str, metadata: dict) -> boo
                 """,
                 (json.dumps(metadata_to_store), payment_id),
             )
+            if cursor.rowcount != 1:
+                return False
             conn.commit()
-            return cursor.rowcount == 1
+            if global_term_days is not None:
+                metadata["fulfillment_target_expiry_ms"] = metadata_to_store[
+                    "fulfillment_target_expiry_ms"
+                ]
+            return True
     except sqlite3.Error as e:
         logging.error(
             "Failed to persist processing metadata for transaction %s: %s",
@@ -4280,6 +4504,75 @@ def mark_pending_transaction_status(
             status,
             e,
         )
+        return False
+
+
+def get_cryptobot_expiration_candidates(limit: int = 20) -> dict[int, str]:
+    """Return previously bound discounted invoices after their normal lifetime."""
+    cutoff = _local_datetime_text(time_utils.get_msk_now() - timedelta(hours=1))
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            rows = conn.execute(
+                """
+                SELECT payment_id, metadata FROM transactions
+                WHERE status = 'pending' AND substr(created_date, 1, 19) <= ?
+                  AND CASE WHEN json_valid(metadata)
+                    THEN lower(json_extract(metadata, '$.payment_method')) = 'cryptobot'
+                      AND json_extract(metadata, '$.referral_discount_applied') = 1
+                    ELSE 0 END
+                ORDER BY transaction_id
+                """,
+                (cutoff,),
+            )
+            candidates = {}
+            for payment_id, raw in rows:
+                metadata = json.loads(raw)
+                identity = _cryptobot_identity(metadata.get("cryptobot_invoice_id"))
+                if (
+                    identity and identity.isascii() and identity.isdecimal()
+                    and metadata.get("cryptobot_binding_state") == "bound"
+                    and not metadata.get("payment_confirmation_verified")
+                    and not _valid_recovery_target(metadata)
+                ):
+                    candidates[int(identity)] = payment_id
+                    if len(candidates) >= limit:
+                        break
+            return candidates
+    except (sqlite3.Error, ValueError, TypeError):
+        logger.exception("Could not load discounted CryptoBot invoices")
+        return {}
+
+
+def expire_confirmed_cryptobot_invoice(payment_id: str, invoice_id: int) -> bool:
+    """Only release an invoice that is still bound, unpaid and unclaimed."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM transactions WHERE payment_id = ? AND status = 'pending'",
+                (payment_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            metadata = json.loads(row["metadata"] or "{}")
+            if (
+                not isinstance(metadata, dict)
+                or _cryptobot_identity(metadata.get("cryptobot_invoice_id")) != str(invoice_id)
+                or _cryptobot_binding_state(row, metadata, invoice_id) != "match"
+                or _cryptobot_invoice_used_elsewhere(conn, payment_id, invoice_id)
+                or metadata.get("payment_confirmation_verified")
+                or _valid_recovery_target(metadata)
+            ):
+                return False
+            metadata["cryptobot_expiration_confirmed"] = True
+            cursor = conn.execute(
+                "UPDATE transactions SET status = 'expired', metadata = ? WHERE payment_id = ?",
+                (json.dumps(metadata), payment_id),
+            )
+            return cursor.rowcount == 1
+    except (sqlite3.Error, ValueError, TypeError):
+        logger.exception("Could not record confirmed CryptoBot expiry")
         return False
 
 
@@ -4871,12 +5164,18 @@ def get_key_by_id(key_id: int):
         return None
 
 
-def get_key_by_email(key_email: str):
+def get_key_by_email(key_email: str, *, host_name: str | None = None):
     try:
         with sqlite3.connect(DB_FILE) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM vpn_keys WHERE key_email = ?", (key_email,))
+            if host_name is None:
+                cursor.execute("SELECT * FROM vpn_keys WHERE key_email = ?", (key_email,))
+            else:
+                cursor.execute(
+                    "SELECT * FROM vpn_keys WHERE host_name = ? AND key_email = ?",
+                    (host_name, key_email),
+                )
             key_data = cursor.fetchone()
             return dict(key_data) if key_data else None
     except sqlite3.Error as e:
@@ -4947,17 +5246,25 @@ def update_key_info(
         return False
 
 
-def update_key_connection_string(key_id: int, connection_string: str):
+_UNCONDITIONAL_CONFIG_UPDATE = object()
+
+
+def update_key_connection_string(
+    key_id: int, connection_string: str, expected: str | None | object = _UNCONDITIONAL_CONFIG_UPDATE
+) -> bool:
     try:
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE vpn_keys SET connection_string = ? WHERE key_id = ?",
-                (connection_string, key_id),
-            )
-            conn.commit()
+            query = "UPDATE vpn_keys SET connection_string = ? WHERE key_id = ?"
+            params = (connection_string, key_id)
+            if expected is not _UNCONDITIONAL_CONFIG_UPDATE:
+                query += " AND connection_string IS ?"
+                params += (expected,)
+            cursor.execute(query, params)
+            return cursor.rowcount == 1
     except sqlite3.Error as e:
         logging.error(f"Failed to update connection string for key {key_id}: {e}")
+        return False
 
 
 def update_key_plan_id(key_id: int, plan_id: int) -> bool:
@@ -5786,6 +6093,11 @@ def delete_user_everywhere(user_id: int) -> bool:
             cursor.execute("DELETE FROM p2p_requests WHERE user_id = ?", (user_id,))
             cursor.execute("DELETE FROM support_messages WHERE user_id = ?", (user_id,))
             cursor.execute("DELETE FROM support_tickets WHERE user_id = ?", (user_id,))
+            cursor.execute(
+                "UPDATE referral_withdrawals SET status = 'declined', decided_at = ? "
+                "WHERE user_id = ? AND status = 'pending'",
+                (_now_iso(), user_id),
+            )
             cursor.execute("DELETE FROM users WHERE telegram_id = ?", (user_id,))
 
             conn.commit()

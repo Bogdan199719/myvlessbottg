@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -186,42 +187,37 @@ async def check_coordination():
 def check_enforcement_snapshot():
     current_ms = clock.get_timestamp_ms(NOW + timedelta(days=31))
     row = dict(
-        key_email="email",
+        user_id=1,
         expiry_date=clock.from_timestamp_ms(current_ms).isoformat(),
         xui_client_uuid="identity",
     )
-    calls = []
     ns = dict(
         subscription_operations=operations,
         time_utils=clock,
-        logger=logging.getLogger(__name__),
-        get_keys_for_host=lambda host: [row],
+        get_key_by_email=lambda email, *, host_name: row,
     )
-
-    def sync(host, states):
-        calls.append(states)
-        return {"checked": len(states), "updated": 0, "errors": 0}
-
-    ns["_sync_clients_state_on_host_sync"] = sync
-    load(
-        "src/shop_bot/modules/xui_api.py", {"_sync_clients_state_with_user_guards"}, ns
-    )
-    sync_guarded = ns["_sync_clients_state_with_user_guards"]
+    load("src/shop_bot/modules/xui_api.py", {"_reconcile_client_write"}, ns)
+    guard = contextmanager(ns["_reconcile_client_write"])
     state = dict(
         expiry_timestamp_ms=current_ms - 86400000,
         telegram_id="1",
         client_identifier="identity",
     )
-    assert sync_guarded("host", {"email": state})["deferred"] == 1
-    assert calls[-1] == {}
+    with guard("host", "email", state, True) as allowed:
+        assert not allowed
     state["expiry_timestamp_ms"] = current_ms
     assert operations.try_acquire(1)
     try:
-        assert sync_guarded("host", {"email": state})["deferred"] == 1
+        with guard("host", "email", state, True) as allowed:
+            assert not allowed
     finally:
         operations.release(1)
 
-    assert sync_guarded("host", {"email": state})["checked"] == 1
+    with guard("host", "email", state, True) as allowed:
+        assert allowed
+        assert not operations.try_acquire(1)
+        assert operations.try_acquire(2)
+        operations.release(2)
     assert operations.try_acquire(1)
     operations.release(1)
 

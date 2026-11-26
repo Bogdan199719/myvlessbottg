@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import secrets
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 from shop_bot.utils import time_utils
 import logging
@@ -2662,73 +2663,41 @@ async def sync_clients_state_on_host(
     host_name: str, desired_by_email: dict[str, dict]
 ) -> dict:
     return await asyncio.to_thread(
-        _sync_clients_state_with_user_guards, host_name, desired_by_email
+        _sync_clients_state_on_host_sync, host_name, desired_by_email,
+        guard_subscriptions=True,
     )
 
 
-def _sync_clients_state_with_user_guards(host_name, desired_by_email):
-    """A delayed DB snapshot must not roll back a foreground grant.
+@contextmanager
+def _reconcile_client_write(host_name, email, state, guarded):
+    if not guarded or state.get("expiry_timestamp_ms") is None or not state.get("telegram_id"):
+        yield True
+        return
 
-    Reservations live in this worker until HTTP writes really finish, including
-    when an asyncio caller times out. Unavailable users retry next cycle.
-    """
-    reserved = set()
-    deferred_users = set()
-    safe = {}
+    # Foreground work claims the user before the panel lock. Never wait for
+    # the user here while already holding a panel lock.
+    user_id = int(state["telegram_id"])
+    if not subscription_operations.try_acquire(user_id):
+        yield False
+        return
     try:
-        for state in desired_by_email.values():
-            if state.get("expiry_timestamp_ms") is None or not state.get("telegram_id"):
-                continue  # Compatibility for IP-limit-only administrative calls.
-            user_id = int(state["telegram_id"])
-            if user_id not in reserved and user_id not in deferred_users:
-                if subscription_operations.try_acquire(user_id):
-                    reserved.add(user_id)
-                else:
-                    deferred_users.add(user_id)
-        current = (
-            {key["key_email"]: key for key in get_keys_for_host(host_name)}
-            if reserved
-            else {}
+        key = get_key_by_email(email, host_name=host_name)
+        expiry = time_utils.parse_iso_to_msk(key.get("expiry_date")) if key else None
+        yield bool(
+            expiry
+            and key["user_id"] == user_id
+            and str(key["xui_client_uuid"]) == str(state.get("client_identifier"))
+            and abs(time_utils.get_timestamp_ms(expiry) - int(state["expiry_timestamp_ms"])) <= 1000
         )
-        for email, state in desired_by_email.items():
-            if state.get("expiry_timestamp_ms") is None or not state.get("telegram_id"):
-                safe[email] = state
-                continue
-            if int(state["telegram_id"]) in deferred_users:
-                continue
-            key = current.get(email)
-            expiry = (
-                time_utils.parse_iso_to_msk(key.get("expiry_date")) if key else None
-            )
-            if (
-                not expiry
-                or abs(
-                    time_utils.get_timestamp_ms(expiry)
-                    - int(state["expiry_timestamp_ms"])
-                )
-                > 1000
-            ):
-                continue
-            if str(key.get("xui_client_uuid")) != str(state.get("client_identifier")):
-                continue
-            safe[email] = state
-        result = _sync_clients_state_on_host_sync(host_name, safe)
-        result["deferred"] = len(desired_by_email) - len(safe)
-        if result["deferred"]:
-            logger.info(
-                "Deferred %s subscription states on host %s during concurrent changes.",
-                result["deferred"],
-                host_name,
-            )
-        return result
     finally:
-        for user_id in reserved:
-            subscription_operations.release(user_id)
+        # The context belongs to the worker, so caller cancellation cannot
+        # release the reservation while the HTTP write is still running.
+        subscription_operations.release(user_id)
 
 
 @_serialize_host_write
 def _sync_clients_state_on_host_sync(
-    host_name: str, desired_by_email: dict[str, dict]
+    host_name: str, desired_by_email: dict[str, dict], *, guard_subscriptions: bool = False
 ) -> dict:
     """
     Synchronize clients on one host to the target state from DB:
@@ -2746,6 +2715,7 @@ def _sync_clients_state_on_host_sync(
         "traffic_fixed": 0,
         "ip_limit_fixed": 0,
         "errors": 0,
+        "deferred": 0,
     }
 
     if not desired_by_email:
@@ -2794,15 +2764,19 @@ def _sync_clients_state_on_host_sync(
                 raw_client = raw_clients_by_email.get(email)
                 if not raw_client:
                     if state.get("recreate_missing"):
-                        recreated_identifier, _ = update_or_create_client_on_panel(
-                            api=api,
-                            inbound_id=inbound.id,
-                            email=email,
-                            absolute_expiry_ms=state.get("expiry_timestamp_ms"),
-                            preserve_longer_expiry=False,
-                            telegram_id=state.get("telegram_id"),
-                            client_identifier=state.get("client_identifier"),
-                        )
+                        with _reconcile_client_write(host_name, email, state, guard_subscriptions) as allowed:
+                            if not allowed:
+                                result["deferred"] += 1
+                                continue
+                            recreated_identifier, _ = update_or_create_client_on_panel(
+                                api=api,
+                                inbound_id=inbound.id,
+                                email=email,
+                                absolute_expiry_ms=state.get("expiry_timestamp_ms"),
+                                preserve_longer_expiry=False,
+                                telegram_id=state.get("telegram_id"),
+                                client_identifier=state.get("client_identifier"),
+                            )
                         if recreated_identifier:
                             result["updated"] += 1
                             result["recreated"] += 1
@@ -2859,13 +2833,15 @@ def _sync_clients_state_on_host_sync(
                     changed = True
 
                 if changed:
-                    _update_raw_client(
-                        api, inbound.id, str(client_identifier), raw_client
-                    )
-                    result["updated"] += 1
-                    if needs_traffic_reset and target_enabled:
-                        if not _normalize_client_traffic_state(api, inbound.id, email):
-                            result["errors"] += 1
+                    with _reconcile_client_write(host_name, email, state, guard_subscriptions) as allowed:
+                        if not allowed:
+                            result["deferred"] += 1
+                            continue
+                        _update_raw_client(api, inbound.id, str(client_identifier), raw_client)
+                        result["updated"] += 1
+                        if needs_traffic_reset and target_enabled:
+                            if not _normalize_client_traffic_state(api, inbound.id, email):
+                                result["errors"] += 1
                 else:
                     result["already_ok"] += 1
 
@@ -2882,25 +2858,24 @@ def _sync_clients_state_on_host_sync(
             if getattr(client, "email", None)
         }
 
-        # Only active records may need stale traffic recovery. A reset can
-        # re-enable a canonical client, so it must never follow a disable.
-        emails_to_reset_stats: set[str] = set()
-        client_updates: list[Client] = []
-
         for email, state in desired_by_email.items():
             result["checked"] += 1
             client = clients_by_email.get(email)
             if not client:
                 if state.get("recreate_missing"):
-                    recreated_identifier, _ = update_or_create_client_on_panel(
-                        api=api,
-                        inbound_id=inbound.id,
-                        email=email,
-                        absolute_expiry_ms=state.get("expiry_timestamp_ms"),
-                        preserve_longer_expiry=False,
-                        telegram_id=state.get("telegram_id"),
-                        client_identifier=state.get("client_identifier"),
-                    )
+                    with _reconcile_client_write(host_name, email, state, guard_subscriptions) as allowed:
+                        if not allowed:
+                            result["deferred"] += 1
+                            continue
+                        recreated_identifier, _ = update_or_create_client_on_panel(
+                            api=api,
+                            inbound_id=inbound.id,
+                            email=email,
+                            absolute_expiry_ms=state.get("expiry_timestamp_ms"),
+                            preserve_longer_expiry=False,
+                            telegram_id=state.get("telegram_id"),
+                            client_identifier=state.get("client_identifier"),
+                        )
                     if recreated_identifier:
                         result["updated"] += 1
                         result["recreated"] += 1
@@ -2948,54 +2923,42 @@ def _sync_clients_state_on_host_sync(
                 except (TypeError, ValueError):
                     result["errors"] += 1
 
-            if target_enabled:
-                # Renewals can keep client.enable=true while only expiry/caps change.
-                # In that case 3x-ui may still show a stale exhausted badge until
-                # resetClientTraffic is called explicitly.
-                if changed and needs_traffic_reset:
-                    emails_to_reset_stats.add(email)
-                else:
-                    traffic_client = traffic_by_email.get(email)
-                    if traffic_client and not bool(
-                        getattr(traffic_client, "enable", True)
-                    ):
-                        logger.info(
-                            "Client '%s' on host '%s' is active in DB but disabled/exhausted in clientTraffics; refreshing.",
-                            email,
-                            host_name,
-                        )
-                        emails_to_reset_stats.add(email)
-                        result["traffic_fixed"] += 1
-
-            if changed:
-                client_updates.append(client)
-            else:
+            traffic_client = traffic_by_email.get(email)
+            stale_traffic = bool(
+                target_enabled
+                and traffic_client
+                and not bool(getattr(traffic_client, "enable", True))
+            )
+            reset_traffic = target_enabled and (needs_traffic_reset or stale_traffic)
+            if not changed and not reset_traffic:
                 result["already_ok"] += 1
+                continue
 
-        # Client-only writes preserve newly recreated/attached clients and
-        # avoid replacing the full inbound from an earlier snapshot.
-        for client in client_updates:
-            try:
-                client_identifier = _ensure_client_identifier_for_protocol(
-                    protocol, client, client.email
-                )
-                _update_client_compat(api, client_identifier, client)
-                result["updated"] += 1
-            except Exception as e:
-                result["errors"] += 1
-                emails_to_reset_stats.discard(client.email)
-                logger.warning(
-                    "Could not update client '%s' on host '%s': %s",
-                    getattr(client, "email", ""),
-                    host_name,
-                    e,
-                )
-
-        # Recover only active clients after a verified write. The helper
-        # refuses expired/disabled records and skips healthy traffic state.
-        for email in emails_to_reset_stats:
-            if not _normalize_client_traffic_state(api, inbound.id, email):
-                result["errors"] += 1
+            with _reconcile_client_write(host_name, email, state, guard_subscriptions) as allowed:
+                if not allowed:
+                    result["deferred"] += 1
+                    continue
+                if changed:
+                    try:
+                        client_identifier = _ensure_client_identifier_for_protocol(
+                            protocol, client, email
+                        )
+                        _update_client_compat(api, client_identifier, client)
+                        result["updated"] += 1
+                    except Exception as e:
+                        result["errors"] += 1
+                        logger.warning(
+                            "Could not update client '%s' on host '%s': %s", email, host_name, e
+                        )
+                        continue
+                else:
+                    result["already_ok"] += 1
+                # A reset can re-enable a client, so it must never follow a disable.
+                if reset_traffic:
+                    if stale_traffic and not needs_traffic_reset:
+                        result["traffic_fixed"] += 1
+                    if not _normalize_client_traffic_state(api, inbound.id, email):
+                        result["errors"] += 1
 
         return result
 

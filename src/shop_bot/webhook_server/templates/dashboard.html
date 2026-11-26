@@ -438,7 +438,7 @@
 	<section id="problem-users" class="analytics-panel {{ 'flash-danger' if stats.problem_users_count > 0 else '' }}" aria-labelledby="problem-users-title">
 		<div class="section-head">
 			<h2 id="problem-users-title">Проблемные пользователи</h2>
-			<span class="panel-note">{{ stats.problem_users_count }}</span>
+			<span class="panel-note">Показано {{ problem_users|length }} из {{ stats.problem_users_count }}</span>
 		</div>
 		{% if problem_users %}
 		<div class="analytics-list">

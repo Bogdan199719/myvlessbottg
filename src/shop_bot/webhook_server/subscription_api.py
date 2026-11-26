@@ -409,6 +409,7 @@ def _resolve_connection_string(key: dict, allow_fallback_fetch: bool) -> str | N
 
 @subscription_bp.route("/sub/<token>", methods=["GET"])
 def get_subscription(token):
+    started = time.monotonic()
     try:
         live_sync_enabled = _bool_setting("subscription_live_sync", default=False)
         live_stats_enabled = _bool_setting("subscription_live_stats", default=False)
@@ -429,9 +430,6 @@ def get_subscription(token):
             )
             abort(403, "Subscription is disabled")
 
-        token_prefix = _token_prefix(token)
-        logger.info("Serving subscription (token prefix: %s)", token_prefix)
-
         user_id = user["telegram_id"]
         keys = get_user_paid_keys(user_id) + get_user_trial_keys(user_id)
         now = time_utils.get_msk_now()
@@ -445,13 +443,6 @@ def get_subscription(token):
                     active_paid_keys.append(key)
             except Exception:
                 continue
-
-        logger.info(
-            "Subscription %s has %s total keys; active by date: %s",
-            token_prefix,
-            len(keys),
-            len(active_paid_keys),
-        )
 
         enabled_host_rows = get_all_hosts(only_enabled=True)
         enabled_hosts = {
@@ -467,11 +458,8 @@ def get_subscription(token):
         if live_sync_enabled:
             missing_emails = {m.get("key_email") for m in get_missing_keys()}
             missing_emails.discard(None)
-            logger.info(f"Missing emails count: {len(missing_emails)}")
         else:
             missing_emails = set()
-
-        logger.info(f"Enabled hosts: {enabled_hosts}")
 
         # Keys that are actually usable right now
         available_paid_keys = [
@@ -498,40 +486,10 @@ def get_subscription(token):
             for k in active_paid_keys
         )
         if has_reconcilable_global_access and missing_hosts:
-            logger.info(
-                "Subscription %s is missing hosts %s; returning available "
-                "configs immediately while background reconciliation handles them.",
-                token_prefix,
-                sorted(missing_hosts),
-            )
+            logger.debug("Subscription relies on background provisioning for %d hosts", len(missing_hosts))
 
-        # Filter out disabled hosts and missing keys
-        filtered_keys = []
-        for k in active_paid_keys:
-            h_name = k.get("host_name")
-            k_email = k.get("key_email")
-            if h_name not in enabled_hosts:
-                logger.warning(
-                    "Subscription %s config filtered out: host '%s' is disabled.",
-                    token_prefix,
-                    h_name,
-                )
-                continue
-            if k_email in missing_emails:
-                logger.warning(
-                    "Subscription %s config filtered out: host '%s' key is missing.",
-                    token_prefix,
-                    h_name,
-                )
-                continue
-            filtered_keys.append(k)
-
-        active_paid_keys = filtered_keys
-        logger.info(
-            "Subscription %s active keys after host/missing filter: %s",
-            token_prefix,
-            len(active_paid_keys),
-        )
+        filtered_count = len(active_paid_keys) - len(available_paid_keys)
+        active_paid_keys = available_paid_keys
 
         # Group by host_name and preserve all candidates ordered by expiry.
         keys_by_host: dict[str, list[dict]] = {}
@@ -547,12 +505,6 @@ def get_subscription(token):
                 len(host_keys),
             )
 
-        logger.info(
-            "Subscription %s grouped %s active keys into %s hosts.",
-            token_prefix,
-            len(active_paid_keys),
-            len(keys_by_host),
-        )
         if len(active_paid_keys) > len(keys_by_host):
             logger.warning(
                 "DEDUP ALERT: %s duplicate host entries require candidate fallback selection.",
@@ -602,10 +554,6 @@ def get_subscription(token):
                 host_name,
             )
 
-        logger.info(
-            "Subscription %s final config count: %s", token_prefix, len(configs)
-        )
-
         subscription_lines = list(configs)
         if configs and _bool_setting("auto_selector_enabled", default=False):
             automatic = host_selector.select_automatic_host(
@@ -633,20 +581,8 @@ def get_subscription(token):
             )
             if automatic:
                 subscription_lines.insert(0, automatic["config"])
-                logger.info(
-                    "Subscription %s automatic selector chose host '%s' from "
-                    "%s eligible logical host(s) on %s panel(s).",
-                    token_prefix,
-                    automatic["host_name"],
-                    automatic["eligible_hosts"],
-                    automatic["eligible_groups"],
-                )
             else:
-                logger.warning(
-                    "Subscription %s automatic selector found no fresh healthy host; "
-                    "manual configs remain available.",
-                    token_prefix,
-                )
+                logger.warning("Auto found no fresh healthy host; manual configs remain available.")
 
         if configs and _bool_setting("happ_routing_enabled", default=False):
             happ_routing_rules = _sanitize_subscription_line(
@@ -755,6 +691,10 @@ def get_subscription(token):
             ).decode("ascii")
             headers["Announce"] = f"base64:{encoded_announce}"
 
+        logger.info(
+            "Subscription served: configs=%d filtered=%d duration_ms=%.1f",
+            len(configs), filtered_count, (time.monotonic() - started) * 1000,
+        )
         return Response(encoded_data, mimetype="text/plain", headers=headers)
 
     except HTTPException:
