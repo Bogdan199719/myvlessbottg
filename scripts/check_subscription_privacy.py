@@ -31,7 +31,7 @@ def main() -> int:
             "key_id": index,
             "host_name": host,
             "service_type": "xui",
-            "plan_id": 1,
+            "plan_id": 0,
             "key_email": f"test-{index}",
             "expiry_date": expiry.isoformat(),
             "connection_string": config,
@@ -60,7 +60,8 @@ def main() -> int:
             patch.object(
                 api,
                 "get_all_hosts",
-                return_value=[{"host_name": "A"}, {"host_name": "B"}],
+                # An enabled location can still be waiting for its key.
+                return_value=[{"host_name": "A"}, {"host_name": "B"}, {"host_name": "C"}],
             )
         )
         for name in ("_call_with_timeout", "_run_on_event_loop"):
@@ -73,7 +74,7 @@ def main() -> int:
             assert response.status_code == 200, agent
             assert response.headers["Hide-Settings"] == "1", agent
             assert response.headers["Hide-Url"] == "1", agent
-            assert response.data == expected_body, "Subscription payload changed"
+            assert response.data == expected_body, "Missing location changed available subscription configs"
             assert response.mimetype == "text/plain"
             assert response.headers["Subscription-Userinfo"] == f"expire={int(expiry.timestamp())}"
             assert response.headers["Cache-Control"] == "no-store, private"

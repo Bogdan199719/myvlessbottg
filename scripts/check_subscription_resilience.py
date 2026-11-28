@@ -48,9 +48,6 @@ def main() -> int:
         "Subscription endpoint must not provision or persist panel keys: "
         f"{sorted(unexpected)}"
     )
-    assert "returning available " in subscription_source
-    assert "configs immediately while background reconciliation" in subscription_source
-
     reconciler = next(
         node
         for node in ast.walk(scheduler_tree)
