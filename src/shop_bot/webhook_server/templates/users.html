@@ -144,7 +144,14 @@
 							{% elif subscription.status == 'paid_expired' %}
 							<strong>Истекла</strong>
 							<small>
-								платная подписка{% if subscription.latest_paid_expiry %}: {{ subscription.latest_paid_expiry.strftime('%d.%m.%Y %H:%M') }}{% endif %}
+								{% set order_expiry = order_expiry_dates.get(user.telegram_id|int) %}
+								{% if subscription.latest_paid_expiry %}
+								платная подписка: {{ subscription.latest_paid_expiry.strftime('%d.%m.%Y %H:%M') }}
+								{% elif order_expiry %}
+								платная подписка: {{ order_expiry.strftime('%d.%m.%Y %H:%M') }} (по данным заказа)
+								{% else %}
+								платная подписка: дата окончания не сохранилась
+								{% endif %}
 							</small>
 							{% elif subscription.status == 'free' %}
 							<strong>Активная</strong>

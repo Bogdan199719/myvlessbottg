@@ -4121,6 +4121,55 @@ def _valid_recovery_target(metadata) -> bool:
         return False
 
 
+def get_expired_vpn_order_dates(
+    user_ids: list[int], now: datetime
+) -> dict[int, datetime]:
+    """Read display dates from the latest completed VPN orders for a user page."""
+    if not user_ids:
+        return {}
+    placeholders = ",".join("?" for _ in user_ids)
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            orders = conn.execute(
+                f"""
+                SELECT user_id, metadata, created_date
+                FROM transactions
+                WHERE user_id IN ({placeholders})
+                  AND status = 'paid' AND amount_rub > 0
+                ORDER BY user_id, julianday(COALESCE(paid_date, created_date)) DESC,
+                         transaction_id DESC
+                """,
+                user_ids,
+            ).fetchall()
+    except sqlite3.Error:
+        logger.exception("Failed to read VPN order expiry dates")
+        return {}
+
+    dates = {}
+    seen_vpn_orders = set()
+    now_ms = time_utils.get_timestamp_ms(now)
+    for user_id, payload, created_date in orders:
+        if user_id in seen_vpn_orders:
+            continue
+        try:
+            metadata = json.loads(payload or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        service = metadata.get("service_type")
+        if service != "xui" and not (service is None and metadata.get("host_name") == "ALL"):
+            continue
+        seen_vpn_orders.add(user_id)
+        if not _valid_recovery_target(metadata):
+            continue
+        created = time_utils.parse_iso_to_msk(created_date)
+        expiry_ms = int(metadata["fulfillment_target_expiry_ms"])
+        if created and time_utils.get_timestamp_ms(created) <= expiry_ms <= now_ms:
+            dates[user_id] = time_utils.from_timestamp_ms(expiry_ms)
+    return dates
+
+
 def _recover_stale_processing_transactions_locked(older_than_minutes: int) -> int:
     cutoff = time_utils.get_msk_now() - timedelta(
         minutes=max(5, int(older_than_minutes))

@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
+import sqlite3
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +20,8 @@ if str(SRC_ROOT) not in sys.path:
 
 from flask import Flask  # noqa: E402
 from jinja2 import Environment, FileSystemLoader  # noqa: E402
+from shop_bot.data_manager import database  # noqa: E402
+from shop_bot.utils import time_utils  # noqa: E402
 from shop_bot.webhook_server.app import (  # noqa: E402
     _admin_list_request_args,
     _paginate_admin_items,
@@ -119,10 +126,57 @@ def _check_templates() -> None:
     assert 'response.headers["Cache-Control"] = "no-store, private"' in app_source
 
 
+def _check_expired_order_dates() -> None:
+    now = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    created = now - timedelta(days=60)
+    paid = created + timedelta(days=1)
+    past = now - timedelta(days=2)
+    later_paid = (paid + timedelta(days=1)).isoformat()
+    target = time_utils.get_timestamp_ms(past)
+    vpn = {"service_type": "xui", "fulfillment_target_expiry_ms": target}
+    bad_target = {**vpn, "fulfillment_target_expiry_ms": True}
+    future = {**vpn, "fulfillment_target_expiry_ms": time_utils.get_timestamp_ms(now + timedelta(days=1))}
+    legacy = {"host_name": "ALL", "fulfillment_target_expiry_ms": str(target)}
+    orders = [
+        (1, "paid", 100, paid.isoformat(), vpn),
+        (1, "paid", 100, later_paid, {**vpn, "service_type": "mtg"}),
+        (1, "paid", 0, later_paid, bad_target),
+        (1, "pending", 100, later_paid, bad_target),
+        (2, "paid", 100, paid.isoformat(), vpn),
+        (2, "paid", 100, later_paid, future),
+        (3, "paid", 100, later_paid, legacy),
+        (4, "paid", 100, later_paid, bad_target),
+        (5, "paid", 100, later_paid, {**vpn, "fulfillment_target_expiry_ms": target // 1000}),
+        (6, "paid", 100, later_paid, vpn),
+    ]
+    with TemporaryDirectory() as directory:
+        db_path = Path(directory) / "test.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE transactions(transaction_id INTEGER PRIMARY KEY,"
+                " user_id INTEGER, status TEXT, amount_rub REAL, paid_date TEXT,"
+                " created_date TEXT, metadata TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO transactions VALUES(NULL,?,?,?,?,?,?)",
+                [
+                    (uid, status, amount, paid_at, created.isoformat(), json.dumps(meta))
+                    for uid, status, amount, paid_at, meta in orders
+                ],
+            )
+        with patch.object(database, "DB_FILE", db_path):
+            assert database.get_expired_vpn_order_dates([1, 2, 3, 4, 5], now) == {
+                1: past,
+                3: past,
+            }
+            assert database.get_expired_vpn_order_dates([], now) == {}
+
+
 def main() -> int:
     _check_pagination_helpers()
     _check_route_invariants()
     _check_templates()
+    _check_expired_order_dates()
     print("Admin pagination checks passed.")
     return 0
 

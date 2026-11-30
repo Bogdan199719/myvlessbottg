@@ -84,6 +84,7 @@ from shop_bot.data_manager.database import (
     get_total_spent_sum,
     get_paginated_transactions,
     get_all_users,
+    get_expired_vpn_order_dates,
     get_user_keys,
     ban_user,
     unban_user,
@@ -2813,6 +2814,15 @@ def create_webhook_app(bot_controller_instance):
         paged_users, pagination = _paginate_admin_items(
             filtered_users, requested_page, per_page
         )
+        order_expiry_dates = get_expired_vpn_order_dates(
+            [
+                int(user["telegram_id"])
+                for user in paged_users
+                if user["subscription_summary"]["status"] == "paid_expired"
+                and user["subscription_summary"]["latest_paid_expiry"] is None
+            ],
+            now,
+        )
 
         # Prepare plans for manual issuance
         all_hosts = get_all_hosts()
@@ -2830,6 +2840,7 @@ def create_webhook_app(bot_controller_instance):
         return render_template(
             "users.html",
             users=paged_users,
+            order_expiry_dates=order_expiry_dates,
             user_metrics=user_metrics,
             list_query=query,
             selected_status=selected_status,
