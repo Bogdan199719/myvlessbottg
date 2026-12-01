@@ -27,10 +27,14 @@ async def runtime_watchdog(controller):
                 age = (datetime.now(timezone.utc) - stamp).total_seconds()
                 if age > 25 * 3600:
                     backup_warning = 'backup_stale'
+                elif age < -300:
+                    backup_warning = 'backup_receipt_invalid'
             except FileNotFoundError:
                 backup_warning = 'backup_missing'
             except (OSError, ValueError, TypeError, KeyError):
                 backup_warning = 'backup_receipt_invalid'
+            if hasattr(monitor, 'backup_status'):
+                monitor.backup_status(backup_warning or 'ok')
             recovery = await asyncio.to_thread(get_payment_recovery_diagnostics)
             if hasattr(monitor, 'payment_recovery_status'):
                 monitor.payment_recovery_status(recovery)
@@ -39,6 +43,8 @@ async def runtime_watchdog(controller):
                 recovery_warnings.add('payment_manual_review_required')
             if recovery.get('unavailable'):
                 recovery_warnings.add('payment_recovery_status_unavailable')
+            if recovery.get('stale_confirmed_yookassa'):
+                recovery_warnings.add('yookassa_delivery_delayed')
             snapshot = monitor.snapshot()
             if snapshot['closing']:
                 return

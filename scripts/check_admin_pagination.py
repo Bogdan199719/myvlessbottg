@@ -75,7 +75,7 @@ def _check_route_invariants() -> None:
     assert "get_user_keys(" not in users_source, (
         "users_page must not issue one key query per user"
     )
-    assert "get_all_keys_with_usernames()" in users_source
+    assert "get_all_key_status_rows()" in users_source
     assert "keys_by_user" in users_source
     assert "_paginate_admin_items(" in users_source
     assert "_paginate_admin_items(" in keys_source

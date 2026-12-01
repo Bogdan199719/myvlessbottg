@@ -10,10 +10,11 @@ from shop_bot.webhook_server.restore_manager import (
     apply_pending_restore,
     quarantine_pending_restore,
 )
-from shop_bot.utils.logging_utils import SensitiveUrlFilter
+from shop_bot.utils.logging_utils import configure_private_logging
 from shop_bot.utils.runtime_alerts import runtime_watchdog
 from shop_bot.utils.process_lock import acquire_instance_lock, InstanceAlreadyRunning
 
+configure_private_logging()
 load_dotenv()
 
 # A database import is staged by the web process and only installed here,
@@ -93,15 +94,9 @@ class _RateLimitedDispatcherNoiseFilter(logging.Filter):
 
 
 def _configure_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - [%(levelname)s] - %(name)s - (%(filename)s).%(funcName)s(%(lineno)d) - %(message)s",
-    )
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("requests").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    for handler in logging.getLogger().handlers:
-        handler.addFilter(SensitiveUrlFilter())
     logging.getLogger("aiogram.dispatcher").addFilter(
         _RateLimitedDispatcherNoiseFilter(interval_seconds=60)
     )

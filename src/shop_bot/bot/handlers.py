@@ -9,7 +9,7 @@ import asyncio
 import sqlite3
 
 from functools import wraps
-from yookassa import Payment
+from shop_bot.modules.yookassa_api import Payment
 from io import BytesIO
 from datetime import timedelta
 from aiosend import CryptoPay

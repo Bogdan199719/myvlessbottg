@@ -52,7 +52,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 from yookassa import Configuration
-from yookassa import Payment
+from shop_bot.modules.yookassa_api import Payment, get_verified_payment_details
 
 from shop_bot.modules import host_selector, mtg_api, xui_api
 from shop_bot.modules.panel_jobs import run_panel_jobs
@@ -100,6 +100,7 @@ from shop_bot.data_manager.database import (
     update_reserved_transaction_metadata,
     finalize_reserved_transaction,
     get_all_keys_with_usernames,
+    get_all_key_status_rows,
     update_key_connection_string,
     can_change_host_endpoint,
     get_host,
@@ -292,10 +293,12 @@ def _build_user_metrics(users: list[dict]) -> dict:
 
 
 def _summarize_user_subscription(
-    user: dict, keys: list[dict], now: datetime | None = None
+    user: dict, keys: list[dict], now: datetime | None = None, *,
+    trial_duration_days: float | None = None,
 ) -> dict:
     now = now or time_utils.get_msk_now()
-    trial_duration_days = _configured_trial_duration_days()
+    if trial_duration_days is None:
+        trial_duration_days = _configured_trial_duration_days()
     paid_active = 0
     trial_active = 0
     active_total = 0
@@ -413,10 +416,8 @@ def _format_remaining_time(seconds_left: float) -> str:
 
 
 def _build_key_expiry_status(
-    key: dict, *, is_trial: bool = False, now: datetime | None = None
+    expiry: datetime | None, *, is_trial: bool, now: datetime
 ) -> dict:
-    now = now or time_utils.get_msk_now()
-    expiry = time_utils.parse_iso_to_msk(key.get("expiry_date"))
 
     if not expiry:
         return {
@@ -1191,11 +1192,6 @@ def create_webhook_app(bot_controller_instance):
             return None
 
     def _build_problem_users() -> list[dict]:
-        users = get_all_users()
-        user_by_id = {
-            int(u["telegram_id"]): u for u in users if u.get("telegram_id") is not None
-        }
-
         reasons_by_user: dict[int, set[str]] = {}
         now = time_utils.get_msk_now()
 
@@ -1229,7 +1225,7 @@ def create_webhook_app(bot_controller_instance):
 
         result = []
         for uid, reasons in reasons_by_user.items():
-            user = user_by_id.get(uid)
+            user = get_user(uid)
             result.append(
                 {
                     "user_id": uid,
@@ -1769,20 +1765,6 @@ def create_webhook_app(bot_controller_instance):
                 analytics["summary"]["total_users"] = total_users
 
                 users_for_status = get_all_users()
-                user_status_counts = _build_user_metrics(
-                    [
-                        {
-                            **user,
-                            "subscription_summary": _summarize_user_subscription(
-                                user,
-                                get_user_keys(int(user["telegram_id"])),
-                                now,
-                            ),
-                        }
-                        for user in users_for_status
-                    ]
-                )
-
                 cursor.execute(
                     """
                     SELECT substr(registration_date, 1, 10) AS day, COUNT(*) AS count
@@ -1832,9 +1814,11 @@ def create_webhook_app(bot_controller_instance):
                 active_trial_users: set[int] = set()
                 expired_paid_users: set[int] = set()
                 expired_trial_users: set[int] = set()
+                keys_by_user: dict[int, list[dict]] = defaultdict(list)
                 for row in cursor.fetchall():
                     key_row = dict(row)
                     user_id = int(key_row["user_id"])
+                    keys_by_user[user_id].append(key_row)
                     state = user_states.setdefault(
                         user_id,
                         {
@@ -1882,6 +1866,19 @@ def create_webhook_app(bot_controller_instance):
                         else:
                             analytics["summary"]["expired_trial_keys"] += 1
                             expired_trial_users.add(user_id)
+
+                user_status_counts = _build_user_metrics(
+                    [
+                        {
+                            **user,
+                            "subscription_summary": _summarize_user_subscription(
+                                user, keys_by_user.get(int(user["telegram_id"]), []), now,
+                                trial_duration_days=trial_duration_days,
+                            ),
+                        }
+                        for user in users_for_status
+                    ]
+                )
 
                 for state in user_states.values():
                     user = state["user"]
@@ -2736,14 +2733,15 @@ def create_webhook_app(bot_controller_instance):
     def users_page():
         users = get_all_users()
         keys_by_user: dict[int, list[dict]] = defaultdict(list)
-        for key in get_all_keys_with_usernames():
+        for key in get_all_key_status_rows():
             keys_by_user[int(key["user_id"])].append(key)
 
         now = time_utils.get_msk_now()
+        trial_days = _configured_trial_duration_days()
         for user in users:
             user["user_keys"] = keys_by_user.get(int(user["telegram_id"]), [])
             user["subscription_summary"] = _summarize_user_subscription(
-                user, user["user_keys"], now
+                user, user["user_keys"], now, trial_duration_days=trial_days
             )
         user_metrics = _build_user_metrics(users)
 
@@ -2854,9 +2852,15 @@ def create_webhook_app(bot_controller_instance):
     def export_users_csv():
         rows = []
         now = time_utils.get_msk_now()
+        keys_by_user: dict[int, list[dict]] = defaultdict(list)
+        for key in get_all_key_status_rows():
+            keys_by_user[int(key["user_id"])].append(key)
+        trial_days = _configured_trial_duration_days()
         for user in get_all_users():
-            keys = get_user_keys(int(user["telegram_id"]))
-            summary = _summarize_user_subscription(user, keys, now)
+            keys = keys_by_user.get(int(user["telegram_id"]), [])
+            summary = _summarize_user_subscription(
+                user, keys, now, trial_duration_days=trial_days
+            )
             rows.append(
                 {
                     "telegram_id": user.get("telegram_id"),
@@ -3131,6 +3135,7 @@ def create_webhook_app(bot_controller_instance):
         active_subscription_users: set[int] = set()
         active_trial_users: set[int] = set()
         active_paid_users: set[int] = set()
+        expiry_cache: dict[tuple, tuple[dict, float]] = {}
         for key in all_keys:
             uid = key["user_id"]
             if uid not in users_map:
@@ -3150,9 +3155,14 @@ def create_webhook_app(bot_controller_instance):
                 and not key["is_trial"]
                 and _key_plan_id(key) <= 0
             )
-            key["expiry_status"] = _build_key_expiry_status(
-                key, is_trial=key["is_trial"], now=now
-            )
+            cache_key = (key.get("expiry_date"), key["is_trial"])
+            if cache_key not in expiry_cache:
+                expiry = time_utils.parse_iso_to_msk(key.get("expiry_date"))
+                expiry_cache[cache_key] = (
+                    _build_key_expiry_status(expiry, is_trial=key["is_trial"], now=now),
+                    expiry.timestamp() if expiry else 0.0,
+                )
+            key["expiry_status"], key["expiry_timestamp"] = expiry_cache[cache_key]
             if key["expiry_status"]["filter"] != "expired" and _is_xui_key(key):
                 active_subscription_users.add(int(uid))
                 if key["is_trial"]:
@@ -3174,8 +3184,7 @@ def create_webhook_app(bot_controller_instance):
             users_map[uid]["user_keys"].append(key)
 
         def _expiry_ts(key_item: dict) -> float:
-            dt = time_utils.parse_iso_to_msk(key_item.get("expiry_date"))
-            return dt.timestamp() if dt else 0.0
+            return key_item["expiry_timestamp"]
 
         # Keep only one GLOBAL key per host for display (latest expiry wins).
         # This prevents "3 servers from 2 hosts" when legacy duplicate rows exist.
@@ -5373,55 +5382,25 @@ def create_webhook_app(bot_controller_instance):
                         return "OK", 200
                 except Exception as e:
                     logger.error(
-                        f"YooKassa webhook: API verification failed for payment {payment_id}: {e}"
+                        "YooKassa webhook: API verification failed for payment %s (%s)", payment_id, type(e).__name__
                     )
                     return "Error", 500
 
-                # Use metadata from API-verified payment object, not from webhook body
-                metadata = {}
-                if hasattr(payment, "metadata") and payment.metadata:
-                    metadata = dict(payment.metadata)
-                if not metadata:
-                    logger.error(
-                        f"YooKassa webhook: Payment {payment_id} has no metadata in API response."
-                    )
+                api_amount = get_verified_payment_details(payment, str(payment_id))
+                if api_amount is None:
+                    logger.error("YooKassa webhook: invalid provider receipt for %s", payment_id)
                     return "Service Unavailable", 503
-
-                # Cross-check paid amount against metadata price
-                api_amount = getattr(getattr(payment, "amount", None), "value", None)
-                api_currency = getattr(
-                    getattr(payment, "amount", None), "currency", None
-                )
-                if str(api_currency or "").upper() != "RUB":
-                    logger.error(
-                        f"YooKassa webhook: Unexpected currency for {payment_id}: {api_currency}"
-                    )
-                    return "Service Unavailable", 503
-                meta_price = metadata.get("price")
-                if api_amount and meta_price is not None:
-                    try:
-                        if abs(float(api_amount) - float(meta_price)) > 0.01:
-                            logger.error(
-                                f"YooKassa webhook: Amount mismatch for {payment_id}: "
-                                f"API amount={api_amount}, metadata price={meta_price}"
-                            )
-                            return "Service Unavailable", 503
-                    except (ValueError, TypeError):
-                        pass
-
-                metadata["provider_payment_id"] = payment_id
-                metadata["payment_method"] = "YooKassa"
-
+                provider_metadata = dict(getattr(payment, "metadata", None) or {})
                 reserved_metadata = reserve_pending_transaction(
-                    payment_id,
-                    metadata=metadata,
+                    str(payment_id),
+                    metadata=provider_metadata,
                     preserve_fulfillment_state=True,
-                    payment_method="YooKassa",
-                    amount_currency=(
-                        float(api_amount) if api_amount is not None else None
-                    ),
-                    currency_name=api_currency,
+                    verified_yookassa_amount=api_amount,
                 )
+                if reserved_metadata is not None:
+                    # Reservation validated and normalized the persisted amount.
+                    api_amount = float(api_amount)
+                api_currency = "RUB"
                 if reserved_metadata is None:
                     if _get_transaction_status(payment_id) == "paid":
                         _set_webhook_processed("yookassa", payment_id)

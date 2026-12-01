@@ -22,8 +22,6 @@ COPY --from=sqlite-build /tmp/libsqlite3.so.0 /usr/local/lib/libsqlite3.so.0
 RUN ldconfig && python -c 'import sqlite3; assert sqlite3.sqlite_version == "3.54.1", sqlite3.sqlite_version'
 
 LABEL maintainer="Bogdan199719"
-ARG RELEASE_REVISION
-LABEL org.opencontainers.image.revision=${RELEASE_REVISION}
 
 WORKDIR /app/project
 
@@ -53,6 +51,11 @@ RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2 \
     && useradd --system --uid "${APP_UID}" --gid "${APP_GID}" --home-dir /app/project appuser \
     && chown -R appuser:appuser /app/project
 
+COPY --chown=appuser:appuser scripts ./scripts
+
 USER appuser
+
+ARG RELEASE_REVISION
+LABEL org.opencontainers.image.revision=${RELEASE_REVISION}
 
 CMD ["python3", "-m", "shop_bot"]

@@ -73,17 +73,11 @@ def _run_on_event_loop(coro, timeout_seconds: int, operation: str):
         return None
 
 
-def _token_prefix(token: str, limit: int = 5) -> str:
-    if not token:
-        return "empty"
-    return f"{token[:limit]}..."
-
-
 def _client_ip() -> str:
     return get_client_ip(request)
 
 
-def _record_invalid_token_request(route_name: str, token: str) -> bool:
+def _record_invalid_token_request(route_name: str) -> bool:
     """Return True when the caller should be rate limited."""
     now = time.monotonic()
     ip = _client_ip()
@@ -124,10 +118,8 @@ def _record_invalid_token_request(route_name: str, token: str) -> bool:
 
     if should_log:
         logger.info(
-            "%s token not found from ip=%s prefix=%s recent_invalid=%s",
+            "%s token not found recent_invalid=%s",
             route_name,
-            ip,
-            _token_prefix(token),
             len(hits),
         )
 
@@ -241,26 +233,20 @@ def _subscription_expiry(all_keys: list[dict], selected_keys: list[dict]):
 def redirect_to_happ(token):
     user = get_user_by_token(token)
     if not user:
-        if _record_invalid_token_request("Happ deeplink", token):
+        if _record_invalid_token_request("Happ deeplink"):
             abort(429, "Too many invalid subscription requests")
         abort(404, "Subscription not found")
     if user.get("is_banned"):
-        logger.warning(
-            "Blocked Happ deeplink for banned subscription (token prefix: %s)",
-            _token_prefix(token),
-        )
+        logger.warning("Blocked Happ deeplink for banned subscription")
         abort(403, "Subscription is disabled")
 
     subscription_url = _build_subscription_link(get_setting("domain"), token)
     if not subscription_url:
-        logger.error(
-            "Failed to build Happ deeplink (token prefix: %s): domain or token missing",
-            _token_prefix(token),
-        )
+        logger.error("Failed to build Happ deeplink: domain or token missing")
         abort(500, "Subscription domain is not configured")
 
     deeplink_url = f"happ://add/{subscription_url}"
-    logger.info("Redirecting to Happ deeplink (token prefix: %s)", _token_prefix(token))
+    logger.info("Redirecting to Happ deeplink")
     return Response(status=302, headers={"Location": deeplink_url})
 
 
@@ -268,26 +254,20 @@ def redirect_to_happ(token):
 def redirect_to_incy(token):
     user = get_user_by_token(token)
     if not user:
-        if _record_invalid_token_request("Incy deeplink", token):
+        if _record_invalid_token_request("Incy deeplink"):
             abort(429, "Too many invalid subscription requests")
         abort(404, "Subscription not found")
     if user.get("is_banned"):
-        logger.warning(
-            "Blocked Incy deeplink for banned subscription (token prefix: %s)",
-            _token_prefix(token),
-        )
+        logger.warning("Blocked Incy deeplink for banned subscription")
         abort(403, "Subscription is disabled")
 
     subscription_url = _build_subscription_link(get_setting("domain"), token)
     if not subscription_url:
-        logger.error(
-            "Failed to build Incy deeplink (token prefix: %s): domain or token missing",
-            _token_prefix(token),
-        )
+        logger.error("Failed to build Incy deeplink: domain or token missing")
         abort(500, "Subscription domain is not configured")
 
     deeplink_url = f"incy://import/{subscription_url}"
-    logger.info("Redirecting to Incy deeplink (token prefix: %s)", _token_prefix(token))
+    logger.info("Redirecting to Incy deeplink")
     return Response(status=302, headers={"Location": deeplink_url})
 
 
@@ -420,14 +400,11 @@ def get_subscription(token):
         user = get_user_by_token(token)
 
         if not user:
-            if _record_invalid_token_request("Subscription", token):
+            if _record_invalid_token_request("Subscription"):
                 abort(429, "Too many invalid subscription requests")
             abort(404, "Subscription not found")
         if user.get("is_banned"):
-            logger.warning(
-                "Blocked fetch for banned subscription (token prefix: %s)",
-                _token_prefix(token),
-            )
+            logger.warning("Blocked fetch for banned subscription")
             abort(403, "Subscription is disabled")
 
         user_id = user["telegram_id"]
@@ -700,9 +677,5 @@ def get_subscription(token):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(
-            "Error serving subscription for token prefix %s: %s",
-            _token_prefix(token),
-            e,
-        )
+        logger.error("Error serving subscription: %s", type(e).__name__)
         return Response("Internal Server Error", status=500)

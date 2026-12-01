@@ -2532,6 +2532,19 @@ def get_all_keys_with_usernames() -> list[dict]:
         return []
 
 
+def get_all_key_status_rows() -> list[dict]:
+    """Batch read only the fields needed for administrative status summaries."""
+    try:
+        with sqlite3.connect(DB_FILE) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT user_id, expiry_date, created_date, plan_id, service_type FROM vpn_keys"
+            )]
+    except sqlite3.Error:
+        logger.exception("Failed to load VPN key status rows")
+        return []
+
+
 def get_all_keys() -> list[dict]:
     try:
         with sqlite3.connect(DB_FILE) as conn:
@@ -3623,6 +3636,21 @@ def bind_cryptobot_invoice(payment_id: str, invoice_id) -> bool:
         return False
 
 
+def _yookassa_amount_matches(expected, actual) -> bool:
+    try:
+        if isinstance(expected, bool) or isinstance(actual, bool):
+            return False
+        expected = Decimal(str(expected))
+        actual = Decimal(str(actual))
+        return (
+            expected.is_finite() and actual.is_finite()
+            and expected > 0 and actual > 0
+            and abs(expected - actual) <= Decimal("0.01")
+        )
+    except (DecimalException, TypeError, ValueError):
+        return False
+
+
 def reserve_pending_transaction(
     payment_id: str,
     metadata: dict | None = None,
@@ -3635,6 +3663,7 @@ def reserve_pending_transaction(
     require_paid_confirmation: bool = False,
     expected_cryptobot_invoice_id: str | None = None,
     expected_cryptobot_amount=None,
+    verified_yookassa_amount=None,
 ) -> dict | None:
     """
     Atomically reserve a pending transaction for processing.
@@ -3744,6 +3773,37 @@ def reserve_pending_transaction(
             else:
                 metadata_to_store.pop("payment_confirmation_verified", None)
             _preserve_cryptobot_binding(confirmation_state, metadata_to_store)
+            if verified_yookassa_amount is not None:
+                if not isinstance(confirmation_state, dict):
+                    return None
+                local_methods = {
+                    str(method).strip().lower()
+                    for method in (row["payment_method"], confirmation_state.get("payment_method"))
+                    if method
+                }
+                if local_methods - {"yookassa"} or not _yookassa_amount_matches(
+                    row["amount_rub"], verified_yookassa_amount
+                ):
+                    return None
+                if any(
+                    not _yookassa_amount_matches(row["amount_rub"], snapshot["price"])
+                    for snapshot in (confirmation_state, metadata or {}) if "price" in snapshot
+                ):
+                    return None
+                # Local order fields are authoritative. Provider fields only
+                # fill gaps in old saved orders.
+                metadata_to_store.update(confirmation_state)
+                metadata_to_store.update(
+                    payment_method="YooKassa",
+                    provider_payment_id=payment_id,
+                    payment_confirmation_verified=True,
+                    price=confirmation_state.get("price", row["amount_rub"]),
+                )
+                metadata_to_store.setdefault("fulfillment_yookassa_confirmed_at", time_utils.get_msk_now().isoformat())
+                metadata_to_store["processing_instance_id"] = _PAYMENT_PROCESS_INSTANCE_ID
+                payment_method = "YooKassa"
+                amount_currency = float(verified_yookassa_amount)
+                currency_name = "RUB"
             if expected_cryptobot_invoice_id is not None:
                 # Claim a legacy invoice under the same DB write lock as reservation.
                 metadata_to_store["cryptobot_invoice_id"] = _cryptobot_identity(expected_cryptobot_invoice_id)
@@ -3863,6 +3923,15 @@ def _paid_retry_is_confirmed(row: dict, metadata: dict) -> bool:
         return False
     if method == "telegram stars":
         return True
+    if method == "yookassa":
+        return (
+            metadata.get("payment_confirmation_verified") is True
+            and isinstance(metadata.get("fulfillment_yookassa_confirmed_at"), str)
+            and metadata["provider_payment_id"] == row.get("payment_id")
+            and str(row.get("payment_method") or "").lower() == "yookassa"
+            and str(row.get("currency_name") or "").upper() == "RUB"
+            and _yookassa_amount_matches(row.get("amount_rub"), row.get("amount_currency"))
+        )
     return method == "cryptobot" and _cryptobot_payment_is_confirmed(row, metadata)
 
 
@@ -4234,14 +4303,23 @@ def get_payment_recovery_diagnostics(older_than_minutes: int = 15) -> dict:
     pre-target orders remain untouched for manual/provider reconciliation.
     """
     counts = {"stale_active": 0, "stale_recoverable": 0,
-              "stale_manual_review": 0, "invalid_processing_state": 0}
-    cutoff = time_utils.get_msk_now() - timedelta(minutes=max(5, int(older_than_minutes)))
+              "stale_manual_review": 0, "invalid_processing_state": 0,
+              "stale_confirmed_yookassa": 0, "oldest_confirmed_yookassa_seconds": 0}
+    now = time_utils.get_msk_now()
+    cutoff = now - timedelta(minutes=max(5, int(older_than_minutes)))
     try:
         # Keep the same lock order as recovery and user-flag acquisition.
         with _pending_payment_owners_lock:
             with sqlite3.connect(Path(DB_FILE).resolve().as_uri() + "?mode=ro", uri=True) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute("SELECT user_id, metadata, created_date FROM transactions WHERE status='processing'").fetchall()
+                confirmed = conn.execute(
+                    """SELECT payment_id, payment_method, amount_rub, amount_currency,
+                              currency_name, metadata
+                       FROM transactions
+                       WHERE status='pending' AND payment_method='YooKassa'
+                         AND metadata LIKE '%"fulfillment_yookassa_confirmed_at"%'"""
+                ).fetchall()
             for row in rows:
                 try:
                     metadata = json.loads(row["metadata"] or "{}")
@@ -4262,6 +4340,22 @@ def get_payment_recovery_diagnostics(older_than_minutes: int = 15) -> dict:
                     counts["stale_recoverable"] += 1
                 else:
                     counts["stale_manual_review"] += 1
+        for row in confirmed:
+            try:
+                metadata = json.loads(row["metadata"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(metadata, dict) or not _paid_retry_is_confirmed(dict(row), metadata):
+                continue
+            verified_at = time_utils.parse_iso_to_msk(metadata["fulfillment_yookassa_confirmed_at"])
+            if verified_at is None:
+                continue
+            age = int((now - verified_at).total_seconds())
+            counts["oldest_confirmed_yookassa_seconds"] = max(
+                age, counts["oldest_confirmed_yookassa_seconds"]
+            )
+            if verified_at < cutoff:
+                counts["stale_confirmed_yookassa"] += 1
         return counts
     except sqlite3.Error:
         logger.error("Payment recovery diagnostics unavailable")
@@ -4694,7 +4788,9 @@ def expire_stale_unpaid_stars_transactions(older_than_hours: int = 48) -> int:
         return 0
 
 
-def get_pending_yookassa_transactions(limit: int = 100) -> list[dict]:
+def get_pending_yookassa_transactions(
+    limit: int = 100, *, after: tuple[str, str] | None = None,
+) -> list[dict]:
     transactions: list[dict] = []
     try:
         with sqlite3.connect(DB_FILE) as conn:
@@ -4712,18 +4808,21 @@ def get_pending_yookassa_transactions(limit: int = 100) -> list[dict]:
                     OR metadata LIKE '%"payment_method": "YooKassa"%'
                     OR metadata LIKE '%"payment_method":"YooKassa"%'
                   )
-                ORDER BY created_date ASC
+                  AND (? IS NULL OR (COALESCE(created_date, ''), payment_id) > (?, ?))
+                ORDER BY COALESCE(created_date, ''), payment_id
                 """,
+                (after[0], *after) if after is not None else (None, None, None),
             )
-            for row in cursor.fetchall():
+            for row in cursor:
                 item = dict(row)
                 try:
                     metadata = json.loads(item.get("metadata") or "{}")
                 except json.JSONDecodeError:
                     continue
-                if str(metadata.get("payment_method") or "").lower() != "yookassa":
+                if not isinstance(metadata, dict) or str(metadata.get("payment_method") or item.get("payment_method") or "").lower() != "yookassa":
                     continue
                 item["metadata_dict"] = metadata
+                item["confirmation_verified"] = _paid_retry_is_confirmed(item, metadata)
                 transactions.append(item)
                 if len(transactions) >= limit:
                     break

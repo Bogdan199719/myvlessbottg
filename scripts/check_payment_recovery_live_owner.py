@@ -27,7 +27,8 @@ with tempfile.TemporaryDirectory(prefix='recovery-owner-') as temporary:
           total_spent REAL,total_months INTEGER,referral_balance REAL,
           referral_balance_all REAL,pending_payment INTEGER);
         CREATE TABLE transactions(payment_id TEXT PRIMARY KEY,user_id INTEGER,
-          status TEXT,metadata TEXT,created_date TEXT);
+          status TEXT,metadata TEXT,created_date TEXT, payment_method TEXT,
+          amount_rub REAL,amount_currency REAL,currency_name TEXT);
         INSERT INTO users VALUES(101,'synthetic',300,3,20,30,0);
         ''')
     old = (time_utils.get_msk_now()-timedelta(hours=1)).isoformat()
@@ -38,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='recovery-owner-') as temporary:
         metadata=dict(provider_payment_id=pid,user_id=101,processing_attempt_id=attempt or uuid.uuid4().hex,processing_started_at=old)
         if target is not None:metadata['fulfillment_target_expiry_ms']=target
         with real_connect(path) as c:
-            c.execute("INSERT INTO transactions VALUES(?,101,'processing',?,?)",(pid,raw if raw is not None else json.dumps(metadata),old))
+            c.execute("INSERT INTO transactions(payment_id,user_id,status,metadata,created_date) VALUES(?,101,'processing',?,?)",(pid,raw if raw is not None else json.dumps(metadata),old))
         return metadata
     def row(pid='order'):
         with real_connect(path) as c:return c.execute('SELECT status,metadata FROM transactions WHERE payment_id=?',(pid,)).fetchone()
@@ -64,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix='recovery-owner-') as temporary:
     put('bad-json',raw='{bad-json')
     before={str(i):row(str(i)) for i in range(8)}
     counts=db.get_payment_recovery_diagnostics()
-    assert counts==dict(stale_active=0,stale_recoverable=0,stale_manual_review=8,invalid_processing_state=1),counts
+    assert counts==dict(stale_active=0,stale_recoverable=0,stale_manual_review=8,invalid_processing_state=1,
+                        stale_confirmed_yookassa=0,oldest_confirmed_yookassa_seconds=0),counts
     assert db.recover_stale_processing_transactions()==0
     assert all(row(pid)==value for pid,value in before.items())
     assert finances()==money

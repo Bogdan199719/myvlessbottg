@@ -107,7 +107,7 @@ def main() -> int:
                 if method:
                     snapshot["payment_method"] = method
                 assert db.create_pending_transaction(payment_id, 1, 100, snapshot)
-                providers[payment_id] = SimpleNamespace(status="succeeded", metadata=snapshot,
+                providers[payment_id] = SimpleNamespace(id=payment_id, status="succeeded", metadata=snapshot,
                     amount=SimpleNamespace(value=amount, currency=currency))
 
             def post(payment_id):

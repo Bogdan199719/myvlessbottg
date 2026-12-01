@@ -23,6 +23,7 @@ class RuntimeHealth:
         self._cycles = {}
         self._bots = {}
         self._payment_recovery = {}
+        self._backup_status = "unknown"
 
     def close(self):
         with self._lock:
@@ -118,6 +119,10 @@ class RuntimeHealth:
         with self._lock:
             self._payment_recovery = dict(counts)
 
+    def backup_status(self, status):
+        with self._lock:
+            self._backup_status = status
+
     def snapshot(self):
         with self._lock:
             now = self._clock()
@@ -183,4 +188,5 @@ class RuntimeHealth:
                 "cycles": cycles, "bots": bots, "heartbeat_age_seconds": heartbeat_age,
                 "closing": self._closing,
                 "payment_recovery": dict(self._payment_recovery),
+                "backup_status": self._backup_status,
             }

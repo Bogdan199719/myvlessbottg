@@ -10,32 +10,19 @@ permissions:
 jobs:
   isolated:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Build candidate
         run: docker build --build-arg RELEASE_REVISION="$GITHUB_SHA" -t stopurban-release-check .
-      - name: Run offline checks
+      - name: Run offline checks on the assembled image
+        run: bash scripts/run_release_checks.sh stopurban-release-check
+      - name: Verify private Nginx logging
         run: |
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=256m \
-            --mount type=bind,src="$PWD",dst=/audit-input,readonly \
-            --workdir /tmp --entrypoint sh stopurban-release-check -ec '
-              mkdir /tmp/candidate
-              cp -R /audit-input/src /audit-input/scripts /audit-input/docs /tmp/candidate/
-              cp /audit-input/pyproject.toml /audit-input/constraints.txt /audit-input/README.md \
-                 /audit-input/Dockerfile /audit-input/docker-compose.yml /tmp/candidate/
-              cd /tmp/candidate
-              export PYTHONPATH=/tmp/candidate/src ISOLATED_ADMIN_TEST=1
-              python -m compileall -q src scripts
-              python -m pip check
-              for check in audit_release_safety callbacks fsm_transitions subscription_business_rules \
-                  payment_attempt_ownership partial_global_payment profit_accounting \
-                  cryptobot_invoice_binding cryptobot_payment_confirmation yookassa_webhook_retry \
-                  admin_reporting_sessions admin_manual_subscription admin_pagination \
-                  auto_selector config_sync subscription_operation_safety xui_client_write_safety \
-                  xui_canonical_preservation xui_v3_route_preference panel_write_serialization \
-                  scheduler_failure_isolation scheduler_progress subscription_notifications \
-                  subscription_privacy support_delivery provision_retry full_backup_restore; do
-                python "scripts/check_$check.py"
-              done
-            '
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
+          python3 scripts/check_private_logging.py --nginx
+      - name: Restore a synthetic Docker release
+        run: sudo python3 scripts/check_recovery_bundle.py --image stopurban-release-check

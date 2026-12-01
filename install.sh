@@ -167,6 +167,14 @@ setup_nginx_ssl() {
 
     sudo ufw allow 18443/tcp
     
+    if ! sudo install -m 0644 "$PROJECT_DIR/scripts/nginx/stopurban-safe-log-format.conf" \
+        /etc/nginx/conf.d/stopurban-safe-log-format.conf ||
+        ! sudo install -m 0644 "$PROJECT_DIR/scripts/nginx/stopurban-safe-server-logging.conf" \
+        /etc/nginx/snippets/stopurban-safe-server-logging.conf; then
+        echo -e "${RED}Failed to install private Nginx logging configuration.${NC}"
+        exit 1
+    fi
+
     # Create Nginx Config (Reverse Proxy to Docker)
     echo -e "${YELLOW}Configuring Nginx Reverse Proxy...${NC}"
     cat <<EOF | sudo tee "$NGINX_CONF"
@@ -182,18 +190,7 @@ server {
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
 
-    # These URL paths contain bearer credentials and must never reach access logs.
-    location ~ ^/(?:sub|happ|cryptobot-webhook)/ {
-        access_log off;
-        proxy_pass http://127.0.0.1:1488;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_connect_timeout 5s;
-        proxy_send_timeout 60s;
-        proxy_read_timeout 300s;
-    }
+    include snippets/stopurban-safe-server-logging.conf;
 
     location / {
         proxy_pass http://127.0.0.1:1488;

@@ -15,7 +15,8 @@ from shop_bot.utils.subscription_rules import configured_trial_days, is_trial_xu
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError
-from yookassa import Configuration, Payment
+from yookassa import Configuration
+from shop_bot.modules.yookassa_api import Payment, get_verified_payment_details
 
 from shop_bot.bot_controller import BotController
 from shop_bot.data_manager import database
@@ -1895,115 +1896,85 @@ async def enforce_mtg_proxies_state() -> None:
     )
 
 
+_yookassa_poll_after: tuple[str, str] | None = None
+_YOOKASSA_BATCH_BUDGET_SECONDS = 20
+
+
 async def process_pending_yookassa_payments(bot: Bot) -> None:
-    """Safety net for YooKassa webhooks: verify and fulfill paid pending payments."""
+    """Rotate through pending orders and reuse locally verified receipts."""
+    global _yookassa_poll_after
     shop_id = await asyncio.to_thread(database.get_setting, "yookassa_shop_id")
     secret_key = await asyncio.to_thread(database.get_setting, "yookassa_secret_key")
-    if not shop_id or not secret_key:
-        return
-
-    pending = await asyncio.to_thread(database.get_pending_yookassa_transactions, 20)
+    pending = await asyncio.to_thread(
+        database.get_pending_yookassa_transactions, 20, after=_yookassa_poll_after
+    )
+    if not pending and _yookassa_poll_after is not None:
+        _yookassa_poll_after = None
+        pending = await asyncio.to_thread(database.get_pending_yookassa_transactions, 20)
     if not pending:
         return
 
-    logger.info(
-        "Scheduler: Checking %s pending YooKassa payment(s) via API.", len(pending)
-    )
-
-    Configuration.account_id = shop_id
-    Configuration.secret_key = secret_key
-
+    if shop_id and secret_key:
+        Configuration.account_id = shop_id
+        Configuration.secret_key = secret_key
+    deadline = time.monotonic() + _YOOKASSA_BATCH_BUDGET_SECONDS
+    provider_unavailable = False
     for tx in pending:
-        payment_id = str(tx.get("payment_id") or "").strip()
-        if not payment_id:
+        if time.monotonic() >= deadline:
+            break
+        payment_id = tx["payment_id"]
+        _yookassa_poll_after = (tx["created_date"] or "", payment_id)
+        if not tx["confirmation_verified"] and (not shop_id or not secret_key):
             continue
-
-        try:
-            payment = await asyncio.to_thread(Payment.find_one, payment_id)
-        except Exception as e:
-            logger.warning(
-                "Scheduler: YooKassa API check failed for payment %s: %s",
+        if tx["confirmation_verified"]:
+            reserved_metadata = await asyncio.to_thread(
+                database.reserve_pending_transaction,
                 payment_id,
-                e,
+                require_paid_confirmation=True,
+                preserve_fulfillment_state=True,
             )
-            continue
-
-        payment_status = getattr(payment, "status", None)
-        if payment_status == "canceled":
-            metadata = dict(tx.get("metadata_dict") or {})
-            metadata["payment_method"] = "YooKassa"
-            metadata["provider_payment_id"] = payment_id
-            marked = await asyncio.to_thread(
-                database.mark_pending_transaction_status,
-                payment_id,
-                "canceled",
-                metadata=metadata,
-                payment_method="YooKassa",
-            )
-            if marked:
-                logger.info(
-                    "Scheduler: YooKassa payment %s is canceled by provider; marked local transaction as canceled.",
-                    payment_id,
-                )
-            continue
-
-        if not payment or payment_status != "succeeded":
-            logger.debug(
-                "Scheduler: YooKassa payment %s is not succeeded yet (status=%s).",
-                payment_id,
-                payment_status,
-            )
-            continue
-
-        stored_metadata = dict(tx.get("metadata_dict") or {})
-        provider_metadata = (
-            dict(payment.metadata)
-            if hasattr(payment, "metadata") and payment.metadata
-            else {}
-        )
-        metadata = _merge_yookassa_payment_metadata(
-            stored_metadata, provider_metadata
-        )
-        if not metadata:
-            logger.error(
-                "Scheduler: YooKassa payment %s succeeded but has no metadata.",
-                payment_id,
-            )
-            continue
-
-        api_amount = getattr(getattr(payment, "amount", None), "value", None)
-        api_currency = getattr(getattr(payment, "amount", None), "currency", None)
-        meta_price = metadata.get("price")
-        if api_amount and meta_price is not None:
+        else:
             try:
-                if abs(float(api_amount) - float(meta_price)) > 0.01:
-                    logger.error(
-                        "Scheduler: YooKassa amount mismatch for %s: API=%s metadata=%s",
-                        payment_id,
-                        api_amount,
-                        meta_price,
-                    )
-                    continue
-            except (TypeError, ValueError):
+                payment = await asyncio.to_thread(Payment.find_one, payment_id)
+            except Exception as error:
+                provider_unavailable = True
                 logger.warning(
-                    "Scheduler: Could not compare YooKassa amount for %s: API=%s metadata=%s",
-                    payment_id,
-                    api_amount,
-                    meta_price,
+                    "Scheduler: YooKassa API check failed for payment %s (%s)",
+                    payment_id, type(error).__name__,
                 )
+                continue
 
-        metadata["provider_payment_id"] = payment_id
-        metadata["payment_method"] = "YooKassa"
+            payment_status = getattr(payment, "status", None)
+            if payment_status == "canceled":
+                await asyncio.to_thread(
+                    database.mark_pending_transaction_status,
+                    payment_id,
+                    "canceled",
+                    metadata={
+                        **tx["metadata_dict"],
+                        "payment_method": "YooKassa",
+                        "provider_payment_id": payment_id,
+                    },
+                    payment_method="YooKassa",
+                )
+                continue
+            if payment_status != "succeeded":
+                continue
 
-        reserved_metadata = await asyncio.to_thread(
-            database.reserve_pending_transaction,
-            payment_id,
-            metadata,
-            payment_method="YooKassa",
-            amount_currency=float(api_amount) if api_amount is not None else None,
-            currency_name=api_currency,
-            preserve_fulfillment_state=True,
-        )
+            api_amount = get_verified_payment_details(payment, payment_id)
+            if api_amount is None:
+                logger.error("Scheduler: invalid YooKassa receipt for payment %s", payment_id)
+                continue
+            stored = tx["metadata_dict"]
+            provider_metadata = dict(getattr(payment, "metadata", None) or {})
+            metadata = _merge_yookassa_payment_metadata(stored, provider_metadata)
+            reserved_metadata = await asyncio.to_thread(
+                database.reserve_pending_transaction,
+                payment_id,
+                metadata,
+                preserve_fulfillment_state=True,
+                verified_yookassa_amount=api_amount,
+            )
         if reserved_metadata is None:
             logger.info(
                 "Scheduler: YooKassa payment %s is no longer pending; skipping.",
@@ -2029,9 +2000,6 @@ async def process_pending_yookassa_payments(bot: Bot) -> None:
             payment_id,
             success=bool(processed_ok),
             metadata=reserved_metadata,
-            payment_method="YooKassa",
-            amount_currency=float(api_amount) if api_amount is not None else None,
-            currency_name=api_currency,
         )
         if not finalized:
             logger.error(
@@ -2054,6 +2022,9 @@ async def process_pending_yookassa_payments(bot: Bot) -> None:
                 "Scheduler: YooKassa payment %s is paid but fulfillment failed; will retry later.",
                 payment_id,
             )
+    if provider_unavailable:
+        raise RuntimeError("YooKassa status requests failed during this cycle")
+
 
 
 async def process_pending_paid_provider_retries(bot: Bot) -> None:
