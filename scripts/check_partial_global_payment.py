@@ -87,9 +87,12 @@ def main():
         text = bot.send_message.call_args.kwargs["text"]
         assert "Подписка активирована" in text and "автоматически" in text
         keys = {k["host_name"]: k for k in db.get_user_keys(1)}
-        assert time_utils.get_timestamp_ms(time_utils.parse_iso_to_msk(keys["offline"]["expiry_date"])) == target
+        later = time_utils.get_timestamp_ms(now + timedelta(days=90))
+        for host in ("working", "offline", "longer"):
+            assert time_utils.get_timestamp_ms(
+                time_utils.parse_iso_to_msk(keys[host]["expiry_date"])
+            ) == later
         assert keys["offline"]["plan_id"] == 30
-        assert time_utils.get_timestamp_ms(time_utils.parse_iso_to_msk(keys["longer"]["expiry_date"])) > target
         assert keys["unrelated"]["plan_id"] == 27
         assert "missing" not in keys, "never invent panel clients"
         assert metadata["fulfillment_deferred_hosts"] == ["longer", "missing", "offline"]

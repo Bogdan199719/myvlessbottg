@@ -2687,7 +2687,7 @@ def _reconcile_client_write(host_name, email, state, guarded):
             expiry
             and key["user_id"] == user_id
             and str(key["xui_client_uuid"]) == str(state.get("client_identifier"))
-            and abs(time_utils.get_timestamp_ms(expiry) - int(state["expiry_timestamp_ms"])) <= 1000
+            and time_utils.get_timestamp_ms(expiry) == int(state["expiry_timestamp_ms"])
         )
     finally:
         # The context belongs to the worker, so caller cancellation cannot
@@ -2798,7 +2798,7 @@ def _sync_clients_state_on_host_sync(
                     try:
                         target_expiry_ms = int(target_expiry_ms)
                         current_expiry_ms = int(raw_client.get("expiryTime") or 0)
-                        if abs(current_expiry_ms - target_expiry_ms) > 1000:
+                        if current_expiry_ms != target_expiry_ms:
                             raw_client["expiryTime"] = target_expiry_ms
                             changed = True
                             needs_traffic_reset = True
@@ -2900,7 +2900,7 @@ def _sync_clients_state_on_host_sync(
             if target_expiry_ms is not None:
                 try:
                     target_expiry_ms = int(target_expiry_ms)
-                    if abs(current_expiry_ms - target_expiry_ms) > 1000:
+                    if current_expiry_ms != target_expiry_ms:
                         client.expiry_time = target_expiry_ms
                         changed = True
                         needs_traffic_reset = True

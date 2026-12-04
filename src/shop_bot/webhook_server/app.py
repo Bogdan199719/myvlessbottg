@@ -18,6 +18,7 @@ import re
 import time as _time
 from collections import defaultdict
 from hmac import compare_digest
+from html import escape
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from shop_bot.utils import time_utils, update_manager
@@ -93,6 +94,7 @@ from shop_bot.data_manager.database import (
     DB_FILE,
     get_next_key_number,
     get_key_by_id,
+    set_xui_keys_expiry,
     update_key_info,
     get_plan_by_id,
     reserve_pending_transaction,
@@ -2159,6 +2161,21 @@ def create_webhook_app(bot_controller_instance):
                 f"Операция с XUI-панелью превысила лимит ожидания ({timeout}с). Проверьте доступность сервера."
             ) from exc
 
+    def _notify_subscription_change(user_id: int, text: str) -> None:
+        bot = _bot_controller.get_bot_instance()
+        loop = current_app.config.get("EVENT_LOOP")
+        if not bot or not loop or not loop.is_running():
+            logger.warning("Skipped admin subscription notification because Telegram is unavailable.")
+            return
+
+        async def send():
+            try:
+                await bot.send_message(user_id, text, parse_mode="HTML")
+            except Exception as error:
+                logger.warning("Admin subscription notification failed (%s).", type(error).__name__)
+
+        asyncio.run_coroutine_threadsafe(send(), loop)
+
     async def _sync_ip_limit_value(events: list[dict], limit_count: int) -> dict:
         """Apply one native IP-limit value to the selected XUI keys."""
         safe_limit_count = max(0, int(limit_count))
@@ -3471,43 +3488,42 @@ def create_webhook_app(bot_controller_instance):
                 return redirect(url_for("keys_page"))
 
             # Check if this key belongs to a Global Plan
-            is_global = False
-            try:
-                enabled_xui_hosts = {
-                    host.get("host_name")
-                    for host in get_all_hosts(only_enabled=True)
-                    if host.get("host_name")
-                }
-                global_plan_ids = get_global_plan_ids()
-                if is_global_xui_key(key_data, global_plan_ids, enabled_xui_hosts):
-                    is_global = True
-            except Exception as e:
-                logger.error(f"Error checking global plan status: {e}")
+            global_plan_ids = get_global_plan_ids()
+
+            def belongs_to_global_vpn(key):
+                return key.get("service_type", "xui") == "xui" and (
+                    key.get("plan_id") == 0 or is_global_xui_key(key, global_plan_ids)
+                )
+
+            is_global = belongs_to_global_vpn(key_data)
 
             keys_to_adjust = [key_data]
             if is_global:
                 user_keys = get_user_keys(key_data["user_id"])
                 # Find other global keys for this user
                 for k in user_keys:
-                    if k["key_id"] != key_id and is_global_xui_key(
-                        k, global_plan_ids, enabled_xui_hosts
-                    ):
+                    if k["key_id"] != key_id and belongs_to_global_vpn(k):
                         keys_to_adjust.append(k)
 
             success_count = 0
             failed_hosts = []
             new_expiry_date = None
             positive_target_ms = None
-            if total_seconds > 0:
+            xui_target_ms = None
+            if total_seconds > 0 or is_global:
                 stored_expiries = [
                     time_utils.parse_iso_to_msk(item.get("expiry_date"))
                     for item in keys_to_adjust
                 ]
                 stored_expiries = [value for value in stored_expiries if value]
                 duration_base = max([time_utils.get_msk_now(), *stored_expiries])
-                positive_target_ms = time_utils.get_timestamp_ms(
+                common_target_ms = time_utils.get_timestamp_ms(
                     duration_base + timedelta(seconds=total_seconds)
                 )
+                if total_seconds > 0:
+                    positive_target_ms = common_target_ms
+                if key_data.get("service_type", "xui") == "xui":
+                    xui_target_ms = common_target_ms
 
             for k in keys_to_adjust:
                 if k.get("service_type") == "mtg":
@@ -3564,14 +3580,14 @@ def create_webhook_app(bot_controller_instance):
                     continue
 
                 try:
-                    if positive_target_ms is not None:
+                    if xui_target_ms is not None:
                         result = _run_async(
                             xui_api.create_or_update_key_on_host_absolute_expiry(
                                 host_name=k["host_name"],
                                 email=k["key_email"],
-                                target_expiry_ms=positive_target_ms,
+                                target_expiry_ms=xui_target_ms,
                                 telegram_id=None,
-                                preserve_longer_expiry=True,
+                                preserve_longer_expiry=not is_global,
                             )
                         )
                     else:
@@ -3591,7 +3607,9 @@ def create_webhook_app(bot_controller_instance):
                     failed_hosts.append(k["host_name"])
                     continue
 
-                if result:
+                if result and (
+                    not is_global or int(result["expiry_timestamp_ms"]) == xui_target_ms
+                ):
                     # Update local DB with new expiry from result
                     expiry_dt = time_utils.from_timestamp_ms(
                         result["expiry_timestamp_ms"]
@@ -3605,13 +3623,26 @@ def create_webhook_app(bot_controller_instance):
                             k["host_name"],
                             k["key_id"],
                         )
+                        failed_hosts.append(k["host_name"])
                         continue
                     success_count += 1
                     new_expiry_date = expiry_dt
                 else:
                     failed_hosts.append(k["host_name"])
 
-            if failed_hosts:
+            deferred_saved = False
+            if is_global and success_count and failed_hosts:
+                deferred_saved = set_xui_keys_expiry(
+                    key_data["user_id"], [key["key_id"] for key in keys_to_adjust],
+                    xui_target_ms,
+                )
+                if deferred_saved:
+                    flash(
+                        "Единый срок сохранён. Недоступные серверы применят его после восстановления.",
+                        "warning",
+                    )
+
+            if failed_hosts and not deferred_saved:
                 flash(
                     f"Не удалось обновить {len(failed_hosts)} ключ(а): "
                     + ", ".join(failed_hosts)
@@ -3631,30 +3662,20 @@ def create_webhook_app(bot_controller_instance):
                     time_parts.append(f"{abs_hours} ч.")
                 time_str = " ".join(time_parts) if time_parts else "0"
 
-                # Notify User
-                bot = _bot_controller.get_bot_instance()
-                if bot and not failed_hosts:
-                    user_id = key_data["user_id"]
+                if not failed_hosts or deferred_saved:
                     if total_seconds > 0:
                         msg_text = (
                             f"🎁 <b>Вам начислен бонус!</b>\n\n"
-                            f"Администратор продлил вашу подписку на <b>{time_str}</b>\n"
-                            f"Обновлено ключей: {success_count}.\n"
+                            f"Администратор продлил вашу подписку на <b>{time_str}</b>."
                         )
                     else:
                         msg_text = (
                             f"⚠️ <b>Изменение подписки</b>\n\n"
-                            f"Срок вашей подписки был уменьшен на <b>{time_str}</b>\n"
-                            f"Обновлено ключей: {success_count}.\n"
+                            f"Срок вашей подписки был уменьшен на <b>{time_str}</b>."
                         )
                     if new_expiry_date:
-                        msg_text += f"Новая дата окончания: <b>{new_expiry_date.strftime('%d.%m.%Y %H:%M')}</b>"
-
-                    loop = current_app.config.get("EVENT_LOOP")
-                    if loop and loop.is_running():
-                        asyncio.run_coroutine_threadsafe(
-                            bot.send_message(user_id, msg_text, parse_mode="HTML"), loop
-                        )
+                        msg_text += f"\nНовая дата окончания: <b>{new_expiry_date:%d.%m.%Y %H:%M} МСК</b>"
+                    _notify_subscription_change(key_data["user_id"], msg_text)
 
                 if is_global and failed_hosts:
                     flash(
@@ -4395,9 +4416,7 @@ def create_webhook_app(bot_controller_instance):
                             ),
                             timeout=45,
                         )
-                        if not result or abs(
-                            int(result["expiry_timestamp_ms"]) - target_expiry_ms
-                        ) > 1000:
+                        if not result or int(result["expiry_timestamp_ms"]) != target_expiry_ms:
                             logger.error(
                                 "Manual duration grant did not reach target for user=%s key_id=%s",
                                 user_id,
@@ -4428,6 +4447,14 @@ def create_webhook_app(bot_controller_instance):
                 )
 
                 if updated_count != len(user_keys):
+                    if updated_count and set_xui_keys_expiry(
+                        user_id, [key["key_id"] for key in user_keys], target_expiry_ms,
+                    ):
+                        flash(
+                            "Единый срок сохранён. Недоступные серверы применят его после восстановления.",
+                            "warning",
+                        )
+                        return redirect(url_for("users_page"))
                     flash(
                         f"Срок установлен не для всех ключей: {updated_count} из {len(user_keys)}. "
                         "Проверьте сроки в разделе «Ключи» и повторите установку срока.",
@@ -4579,11 +4606,11 @@ def create_webhook_app(bot_controller_instance):
                                     email=existing_key_db["key_email"],
                                     target_expiry_ms=global_target_expiry_ms,
                                     telegram_id=str(user_id),
-                                    preserve_longer_expiry=True,
+                                    preserve_longer_expiry=False,
                                 ),
                                 timeout=45,
                             )
-                            if result:
+                            if result and int(result["expiry_timestamp_ms"]) == global_target_expiry_ms:
                                 expiry_dt = time_utils.from_timestamp_ms(
                                     result["expiry_timestamp_ms"]
                                 )
@@ -4618,7 +4645,7 @@ def create_webhook_app(bot_controller_instance):
                                 ),
                                 timeout=45,
                             )
-                            if result:
+                            if result and int(result["expiry_timestamp_ms"]) == global_target_expiry_ms:
                                 new_key_id = await asyncio.to_thread(
                                     add_new_key,
                                     user_id=user_id,
@@ -4653,6 +4680,15 @@ def create_webhook_app(bot_controller_instance):
                     )
                     return redirect(url_for("users_page"))
                 if issued_count != len(hosts):
+                    deferred_saved = set_xui_keys_expiry(
+                        user_id,
+                        [
+                            key["key_id"] for key in user_keys
+                            if key.get("service_type", "xui") == "xui"
+                            and key.get("host_name") in {host["host_name"] for host in hosts}
+                        ],
+                        global_target_expiry_ms,
+                    )
                     logger.error(
                         "Manual global issue incomplete for user %s: %s/%s hosts.",
                         user_id,
@@ -4661,8 +4697,12 @@ def create_webhook_app(bot_controller_instance):
                     )
                     flash(
                         f"Подписка выдана не полностью: {issued_count} из {len(hosts)} серверов. "
-                        "Статистика не начислена. Не повторяйте общую выдачу: после проверки серверов "
-                        "обработайте только отставшие ключи в разделе «Ключи».",
+                        "Статистика не начислена. "
+                        + (
+                            "Единый срок сохранён для фоновой синхронизации."
+                            if deferred_saved else
+                            "Проверьте сроки в разделе «Ключи» перед повторной выдачей."
+                        ),
                         "warning",
                     )
                     return redirect(url_for("users_page"))
@@ -4753,20 +4793,13 @@ def create_webhook_app(bot_controller_instance):
             # Update user stats
             update_user_stats(user_id, 0, month_qty)
 
-            # Notify User
-            bot = _bot_controller.get_bot_instance()
-            if bot:
-                loop = current_app.config.get("EVENT_LOOP")
-                verdict_text = f"Администратор выдал вам подписку: <b>{plan['plan_name']}</b>\nСрок: {month_qty} мес."
-                if loop and loop.is_running():
-                    asyncio.run_coroutine_threadsafe(
-                        bot.send_message(
-                            user_id,
-                            f"🎁 <b>Вам выдана подписка!</b>\n\n{verdict_text}",
-                            parse_mode="HTML",
-                        ),
-                        loop,
-                    )
+            verdict_text = (
+                f"Администратор выдал вам подписку: <b>{escape(plan['plan_name'])}</b>"
+                f"\nСрок: {month_qty} мес."
+            )
+            _notify_subscription_change(
+                user_id, f"🎁 <b>Вам выдана подписка!</b>\n\n{verdict_text}"
+            )
 
             flash(msg, "success")
 

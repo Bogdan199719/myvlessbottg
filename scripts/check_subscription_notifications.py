@@ -62,9 +62,10 @@ async def check_notifications(database, scheduler, time_utils):
         with sqlite3.connect(database.DB_FILE) as conn:
             conn.execute("DELETE FROM sent_notifications")
 
-    async def run(keys, bot, *, disabled_hosts=()):
+    async def run(keys, bot, *, disabled_hosts=(), fresh_keys=None):
         with (
             patch.object(scheduler.database, "get_all_keys", return_value=keys),
+            patch.object(database, "get_user_keys", return_value=keys if fresh_keys is None else fresh_keys),
             patch.object(scheduler.database, "get_global_plan_ids", return_value={27}),
             patch.object(
                 database,
@@ -83,13 +84,14 @@ async def check_notifications(database, scheduler, time_utils):
     ):
         # Exercise the real dispatcher and persisted deduplication for every
         # product, including free access retaining plan_id=0 and MTG plan_id=0.
-        for kind in ("paid", "trial", "free", "proxy"):
-            expected = (
-                scheduler.TRIAL_NOTIFY_HOURS
-                if kind == "trial"
-                else scheduler.PAID_NOTIFY_HOURS
-            )
-            for hours in sorted(scheduler.PAID_NOTIFY_HOURS):
+        schedules = {
+            "paid": {24, 1, 0, -72},
+            "trial": {1, 0, -24},
+            "free": {24, 1, 0, -72},
+            "proxy": {24, 1, 0},
+        }
+        for kind, expected in schedules.items():
+            for hours in (24, 1, 0, -24, -72, -168):
                 reset()
                 expiry = now + timedelta(hours=hours, minutes=-30)
                 keys = keys_for(kind, expiry, count=1 if kind == "proxy" else 3)
@@ -115,10 +117,25 @@ async def check_notifications(database, scheduler, time_utils):
         reset()
         bot = SimpleNamespace(send_message=AsyncMock())
         await run(keys_for("paid", now + timedelta(minutes=30)), bot)
+        assert "30 мин." in bot.send_message.await_args.kwargs["text"]
+        assert "МСК" in bot.send_message.await_args.kwargs["text"]
         later = now + timedelta(days=30)
         with patch.object(time_utils, "get_msk_now", return_value=later):
             await run(keys_for("paid", later + timedelta(minutes=30)), bot)
         assert bot.send_message.await_count == 2
+
+        reset()
+        bot = SimpleNamespace(send_message=AsyncMock())
+        renewed_keys = keys_for("paid", now + timedelta(days=30))
+        stale = keys_for("paid", now - timedelta(minutes=15))
+        await run([stale[0], *renewed_keys[1:]], bot)
+        await run(stale, bot, fresh_keys=renewed_keys)
+        bot.send_message.assert_not_awaited()
+
+        # A late cycle still sends the relevant pre-expiry message.
+        await run(keys_for("paid", now + timedelta(hours=22)), bot)
+        bot.send_message.assert_awaited_once()
+        assert "22 часа" in bot.send_message.await_args.kwargs["text"]
 
         # Telegram/network failure is retried; it must not create a sent row.
         reset()
@@ -217,6 +234,65 @@ async def check_notifications(database, scheduler, time_utils):
                     text = payload["text"].lower()
                     assert all(word not in text for word in ("пробн", "бесплат", "без оплаты"))
 
+    with patch.object(time_utils, "get_msk_now", return_value=now):
+        registration = (now - timedelta(hours=3, minutes=5)).isoformat()
+        with sqlite3.connect(database.DB_FILE) as conn:
+            conn.executemany(
+                "INSERT INTO users(telegram_id, registration_date, agreed_to_terms) VALUES (?, ?, 1)",
+                [(user_id, registration) for user_id in range(1000, 1103)],
+            )
+            conn.execute(
+                "INSERT INTO p2p_requests(request_id, user_id, submitted, created_at) VALUES (?, ?, 1, ?)",
+                ("synthetic", 1000, now.isoformat()),
+            )
+            conn.execute("UPDATE users SET is_banned=1 WHERE telegram_id=1001")
+        bot = SimpleNamespace(send_message=AsyncMock())
+        await scheduler.check_idle_onboarding_users(bot)
+        await scheduler.check_idle_onboarding_users(bot)
+        assert bot.send_message.await_count == 101
+        recipients = {call.kwargs["chat_id"] for call in bot.send_message.await_args_list}
+        assert recipients == set(range(1002, 1103))
+
+
+async def check_global_expiry_repair(database, scheduler, time_utils):
+    now = time_utils.get_msk_now().replace(microsecond=0)
+    target = time_utils.get_timestamp_ms(now + timedelta(days=30))
+    for host, days in (("ready", 30), ("older", 1), ("expired", -1), ("disabled", 50)):
+        assert database.add_new_key(
+            101, host, f"id-{host}", f"synthetic-global-{host}",
+            time_utils.get_timestamp_ms(now + timedelta(days=days)), "vless://synthetic", 27,
+        )
+    assert database.add_new_key(
+        101, "proxy", "mtg-id", "synthetic-proxy", target - 3_600_000,
+        "tg://proxy", 0, service_type="mtg",
+    )
+
+    async def provision(**values):
+        assert values["host_name"] == "new"
+        assert values["target_expiry_ms"] == target
+        assert values["preserve_longer_expiry"] is False
+        return {
+            "email": values["email"], "client_uuid": "new-uuid",
+            "expiry_timestamp_ms": target, "connection_string": "vless://synthetic",
+        }
+
+    with (
+        patch.object(database, "get_all_hosts", return_value=[
+            {"host_name": name} for name in ("ready", "older", "expired", "new")
+        ]),
+        patch.object(database, "get_global_plan_ids", return_value={27}),
+        patch.object(scheduler.xui_api, "create_or_update_key_on_host_absolute_expiry", side_effect=provision) as create,
+    ):
+        await scheduler.auto_provision_new_hosts_for_global_users()
+        await scheduler.auto_provision_new_hosts_for_global_users()
+        create.assert_awaited_once()
+    keys = {key["host_name"]: key for key in database.get_user_keys(101)}
+    for host in ("ready", "older", "expired", "new"):
+        assert time_utils.get_timestamp_ms(time_utils.parse_iso_to_msk(keys[host]["expiry_date"])) == target
+    assert keys["expired"]["xui_client_uuid"] == "id-expired"
+    assert time_utils.get_timestamp_ms(time_utils.parse_iso_to_msk(keys["disabled"]["expiry_date"])) > target
+    assert time_utils.get_timestamp_ms(time_utils.parse_iso_to_msk(keys["proxy"]["expiry_date"])) == target - 3_600_000
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="subscription-notifications-") as folder:
@@ -226,6 +302,7 @@ def main():
 
         database.initialize_db()
         asyncio.run(check_notifications(database, scheduler, time_utils))
+        asyncio.run(check_global_expiry_repair(database, scheduler, time_utils))
     print("Subscription notification checks: OK")
 
 

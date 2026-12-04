@@ -2545,12 +2545,19 @@ def get_all_key_status_rows() -> list[dict]:
         return []
 
 
-def get_all_keys() -> list[dict]:
+def get_all_keys(*, include_banned: bool = True) -> list[dict]:
     try:
         with sqlite3.connect(DB_FILE) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM vpn_keys")
+            if include_banned:
+                cursor.execute("SELECT * FROM vpn_keys")
+            else:
+                cursor.execute(
+                    """SELECT k.* FROM vpn_keys k
+                    JOIN users u ON u.telegram_id=k.user_id
+                    WHERE COALESCE(u.is_banned, 0)=0"""
+                )
             return [dict(row) for row in cursor.fetchall()]
     except sqlite3.Error as e:
         logging.error(f"Failed to get all keys: {e}")
@@ -4109,15 +4116,24 @@ def commit_global_payment_entitlement(
             }
             if not successful <= issued:
                 return False
+            # A resumed payment can be older than a later renewal. Keep the
+            # later local term as one deadline across all of the target hosts.
+            if not stored.get("fulfillment_target_corrected_at"):
+                target_ms = max(
+                    [target_ms] + [
+                        time_utils.get_timestamp_ms(current)
+                        for _, host, expiry in keys
+                        if host in targets
+                        and (current := time_utils.parse_iso_to_msk(expiry))
+                    ]
+                )
             target_date = time_utils.from_timestamp_ms(target_ms)
-            for key_id, host, expiry in keys:
+            for key_id, host, _ in keys:
                 if host not in targets:
                     continue
-                current = time_utils.parse_iso_to_msk(expiry)
-                desired = max(current, target_date) if current else target_date
                 conn.execute(
                     "UPDATE vpn_keys SET expiry_date = ?, plan_id = ? WHERE key_id = ?",
-                    (desired.isoformat(sep=" "), plan_id, key_id),
+                    (target_date.isoformat(sep=" "), plan_id, key_id),
                 )
             stored["fulfillment_deferred_hosts"] = sorted(targets - successful)
             stored["fulfillment_entitlement_committed_at"] = _now_iso()
@@ -5365,6 +5381,27 @@ def get_user_trial_keys(user_id: int):
         return []
 
 
+def set_xui_keys_expiry(user_id: int, key_ids: list[int], expiry_ms: int) -> bool:
+    """Persist one exact deadline for keys bound to the same VPN operation."""
+    if not key_ids:
+        return True
+    try:
+        expiry = time_utils.from_timestamp_ms(expiry_ms)
+        with sqlite3.connect(DB_FILE) as conn:
+            cursor = conn.executemany(
+                """UPDATE vpn_keys SET expiry_date = ?
+                WHERE key_id = ? AND user_id = ? AND service_type = 'xui'""",
+                [(expiry, key_id, user_id) for key_id in key_ids],
+            )
+            if cursor.rowcount != len(key_ids):
+                conn.rollback()
+                return False
+            return True
+    except (sqlite3.Error, ValueError, OverflowError) as error:
+        logger.error("Could not save common VPN expiry (%s).", type(error).__name__)
+        return False
+
+
 def update_key_info(
     key_id: int,
     expiry_date: datetime,
@@ -6104,11 +6141,14 @@ def get_all_users() -> list[dict]:
 
 
 def get_idle_onboarding_users(
-    min_age_hours: int, max_age_hours: int, limit: int = 100
+    min_age_hours: int,
+    max_age_hours: int,
+    limit: int = 100,
+    *,
+    exclude_notification_type: str | None = None,
 ) -> list[dict]:
     """Return users who registered but never started any subscription flow."""
     now = time_utils.get_msk_now()
-    candidates: list[dict] = []
     try:
         with sqlite3.connect(DB_FILE) as conn:
             conn.row_factory = sqlite3.Row
@@ -6120,26 +6160,36 @@ def get_idle_onboarding_users(
                 WHERE COALESCE(u.is_banned, 0) = 0
                   AND COALESCE(u.agreed_to_terms, 0) = 1
                   AND COALESCE(u.trial_used, 0) = 0
-                  AND u.registration_date IS NOT NULL
+                  AND COALESCE(u.pending_payment, 0) = 0
+                  AND julianday(u.registration_date) > julianday(?)
+                  AND julianday(u.registration_date) <= julianday(?)
                   AND NOT EXISTS (
                       SELECT 1 FROM vpn_keys k WHERE k.user_id = u.telegram_id
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM transactions t WHERE t.user_id = u.telegram_id
                   )
-                ORDER BY u.registration_date ASC
-                """
+                  AND NOT EXISTS (
+                      SELECT 1 FROM p2p_requests p
+                      WHERE p.user_id = u.telegram_id AND p.submitted = 1
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sent_notifications n
+                      WHERE n.user_id = u.telegram_id AND n.key_id IS NULL
+                        AND n.notification_type = ? AND n.hours_mark = ?
+                  )
+                ORDER BY julianday(u.registration_date), u.telegram_id
+                LIMIT ?
+                """,
+                (
+                    (now - timedelta(hours=max_age_hours)).isoformat(),
+                    (now - timedelta(hours=min_age_hours)).isoformat(),
+                    exclude_notification_type,
+                    min_age_hours,
+                    limit,
+                ),
             )
-            for row in cursor.fetchall():
-                registered_at = time_utils.parse_iso_to_msk(row["registration_date"])
-                if not registered_at:
-                    continue
-                age_hours = (now - registered_at).total_seconds() / 3600
-                if min_age_hours <= age_hours < max_age_hours:
-                    candidates.append(dict(row))
-                    if len(candidates) >= limit:
-                        break
-            return candidates
+            return [dict(row) for row in cursor.fetchall()]
     except sqlite3.Error as e:
         logging.error(f"Failed to get idle onboarding users: {e}")
         return []

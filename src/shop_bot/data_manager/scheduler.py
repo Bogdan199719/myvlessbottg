@@ -14,7 +14,7 @@ from shop_bot.utils.subscription_rules import configured_trial_days, is_trial_xu
 
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from yookassa import Configuration
 from shop_bot.modules.yookassa_api import Payment, get_verified_payment_details
 
@@ -30,11 +30,13 @@ from shop_bot.bot import handlers
 CHECK_INTERVAL_SECONDS = 60
 _STARTUP_DELAY_SECONDS = 10
 _CLIENT_STATE_ENFORCE_INTERVAL_SECONDS = 300
-PAID_NOTIFY_HOURS = {24, 1, 0, -24, -72, -168}
-TRIAL_NOTIFY_HOURS = {1, 0, -24, -72}
-ONBOARDING_IDLE_NOTIFY_HOURS = (3, 24, 72)
+PAID_NOTIFY_HOURS = {24: 1, 1: 0, 0: -24, -72: -96}
+TRIAL_NOTIFY_HOURS = {1: 0, 0: -24, -24: -48}
+PROXY_NOTIFY_HOURS = {24: 0, 0: -24}
+ONBOARDING_IDLE_NOTIFY_HOURS = (3, 24)
 ONBOARDING_IDLE_WINDOW_HOURS = 2
 ONBOARDING_IDLE_NOTIFICATION_TYPE = "onboarding_idle"
+_notification_backoff_until = 0.0
 
 _DEFAULT_PROVISION_TIMEOUT_SECONDS = 45
 _HOST_FAILURE_BACKOFF_SECONDS = 15 * 60
@@ -199,252 +201,93 @@ def format_time_left(hours: int) -> str:
             return f"{hours} часов"
 
 
+def _expiry_message_details(expiry_date: datetime, now: datetime) -> tuple[str, str]:
+    deadline = expiry_date.strftime("%d.%m.%Y в %H:%M МСК")
+    seconds_left = (expiry_date - now).total_seconds()
+    minutes = max(1, math.ceil(seconds_left / 60))
+    if seconds_left < 60:
+        return deadline, "меньше минуты"
+    hours, minutes = divmod(minutes, 60)
+    if hours and not minutes:
+        return deadline, format_time_left(hours)
+    minutes_text = f"{minutes} мин."
+    return deadline, f"{format_time_left(hours)} {minutes_text}" if hours else minutes_text
+
+
+def _expiry_reminder_mark(
+    expiry_date: datetime, now: datetime, marks: dict[int, int]
+) -> int | None:
+    hours_left = (expiry_date - now).total_seconds() / 3600
+    return next(
+        (mark for mark, cutoff in marks.items() if cutoff < hours_left <= mark),
+        None,
+    )
+
+
 def _notification_type_for_expiry_cycle(base_type: str, expiry_date: datetime) -> str:
     expiry_ms = time_utils.get_timestamp_ms(expiry_date)
     return f"{base_type}:{expiry_ms}"
 
 
-async def send_subscription_notification(
+async def _send_expiry_reminder(
     bot: Bot,
     user_id: int,
-    key_id: int,
-    time_left_hours: int,
     expiry_date: datetime,
-    is_trial: bool = False,
+    hours_mark: int,
+    product: str,
+    renewal_callback: str,
 ) -> bool:
-    try:
-        expiry_str = expiry_date.strftime("%d.%m.%Y в %H:%M")
+    global _notification_backoff_until
+    now = time_utils.get_msk_now()
+    if hours_mark > 0 and expiry_date <= now:
+        return False
+    deadline, time_left = _expiry_message_details(expiry_date, now)
+    if hours_mark > 0:
+        text = f"<b>{product}</b> заканчивается через <b>{time_left}</b>."
+        button = "Продлить доступ"
+    elif hours_mark == 0:
+        text = f"<b>{product}</b> закончился. Можно восстановить доступ."
+        button = "Восстановить доступ"
+    else:
+        text = f"Срок доступа закончился. Если {product} ещё нужен, можно подключить его снова."
+        button = "Подключить снова"
 
-        if time_left_hours > 0:
-            time_text = format_time_left(time_left_hours)
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка закончится через <b>{time_text}</b>! "
-                f"Продли её, чтобы всё было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Продлить подписку"
-            callback_data = "select_host_new_ALL"
-        elif time_left_hours == 0:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка уже закончилась. "
-                f"Продли её, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Восстановить доступ"
-            callback_data = "select_host_new_ALL"
-        elif time_left_hours == -24:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка закончилась вчера. "
-                f"Продли её, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Купить подписку"
-            callback_data = "select_host_new_ALL"
-        elif time_left_hours == -72:
-            message = (
-                "☀️ <b>Проверка связи!</b>\n\n"
-                "Твоя подписка уже 3 дня отдыхает без тебя. "
-                "Если интернет снова начал капризничать, можно быстро вернуть доступ одной кнопкой 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Вернуть доступ"
-            callback_data = "select_host_new_ALL"
-        else:  # -168 follow-up
-            message = (
-                "📡 <b>Твой VPN передаёт сигнал</b>\n\n"
-                "Подписка закончилась неделю назад. Если доступ ещё нужен, "
-                "его можно восстановить без новой настройки — просто продли подписку.\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "💳 Восстановить VPN"
-            callback_data = "select_host_new_ALL"
-
-        builder = InlineKeyboardBuilder()
-        builder.button(text=btn_text, callback_data=callback_data)
+    builder = InlineKeyboardBuilder()
+    builder.button(text=button, callback_data=renewal_callback)
+    if renewal_callback.startswith("extend_key_"):
+        builder.button(text="Мои прокси", callback_data="manage_keys")
         builder.adjust(1)
 
-        await bot.send_message(
-            chat_id=user_id,
-            text=message,
-            reply_markup=builder.as_markup(),
-            parse_mode="HTML",
-        )
-        logger.info(
-            f"Sent subscription notification to user {user_id} for key {key_id} ({time_left_hours} hours left, trial={is_trial})."
-        )
-        return True
-    except TelegramForbiddenError as e:
-        logger.warning(
-            f"Cannot send subscription notification to user {user_id}: {e}. Marking as handled."
-        )
-        return True
-    except Exception as e:
-        logger.error(f"Error sending subscription notification to user {user_id}: {e}")
-        return False
-
-
-async def send_global_subscription_notification(
-    bot: Bot,
-    user_id: int,
-    time_left_hours: int,
-    expiry_date: datetime,
-    hosts_count: int,
-) -> bool:
     try:
-        expiry_str = expiry_date.strftime("%d.%m.%Y в %H:%M")
-
-        if time_left_hours > 0:
-            time_text = format_time_left(time_left_hours)
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка закончится через <b>{time_text}</b>! "
-                f"Продли её, чтобы всё было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Продлить подписку"
-        elif time_left_hours == 0:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка уже закончилась. "
-                f"Продли её, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Восстановить доступ"
-        elif time_left_hours == -24:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твоя подписка закончилась вчера. "
-                f"Продли её, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "💳 Купить подписку"
-        elif time_left_hours == -72:
-            message = (
-                "☀️ <b>Проверка связи!</b>\n\n"
-                "Твоя подписка уже 3 дня отдыхает без тебя. "
-                "Если интернет снова начал капризничать, можно быстро вернуть доступ одной кнопкой 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Вернуть доступ"
-        else:  # -168 follow-up
-            message = (
-                "📡 <b>Твой VPN передаёт сигнал</b>\n\n"
-                "Подписка закончилась неделю назад. Если доступ ещё нужен, "
-                "его можно восстановить без новой настройки — просто продли подписку.\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "💳 Восстановить VPN"
-
-        builder = InlineKeyboardBuilder()
-        builder.button(text=btn_text, callback_data="select_host_new_ALL")
-        builder.adjust(1)
-
         await bot.send_message(
             chat_id=user_id,
-            text=message,
+            text=f"{text}\n\nДата окончания: <b>{deadline}</b>",
             reply_markup=builder.as_markup(),
             parse_mode="HTML",
         )
-        logger.info(
-            f"Sent GLOBAL subscription notification to user {user_id} ({hosts_count} hosts, {time_left_hours} hours left)."
-        )
+        logger.info("Sent expiry reminder (%s, mark=%s).", product, hours_mark)
         return True
-    except TelegramForbiddenError as e:
-        logger.warning(
-            f"Cannot send GLOBAL subscription notification to user {user_id}: {e}. Marking as handled."
-        )
+    except TelegramForbiddenError:
+        logger.info("Expiry reminder unavailable to recipient (%s).", product)
         return True
-    except Exception as e:
-        logger.error(
-            f"Error sending GLOBAL subscription notification to user {user_id}: {e}"
-        )
+    except TelegramRetryAfter as error:
+        _notification_backoff_until = time.monotonic() + error.retry_after
+        logger.warning("Telegram asked to pause reminders for %s seconds.", error.retry_after)
         return False
-
-
-async def send_proxy_expiry_notification(
-    bot: Bot, user_id: int, key_id: int, time_left_hours: int, expiry_date: datetime
-) -> bool:
-    try:
-        expiry_str = expiry_date.strftime("%d.%m.%Y в %H:%M")
-
-        if time_left_hours > 0:
-            time_text = format_time_left(time_left_hours)
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твой Telegram-прокси закончится через <b>{time_text}</b>! "
-                f"Продли его, чтобы всё было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Продлить прокси"
-            callback_data = f"extend_key_{key_id}"
-        elif time_left_hours == 0:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твой Telegram-прокси уже закончился. "
-                f"Продли его, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Активировать прокси"
-            callback_data = f"extend_key_{key_id}"
-        elif time_left_hours == -24:
-            message = (
-                f"✨ <b>Внимание!</b> ✨\n\n"
-                f"☀️ Солнышко, твой Telegram-прокси закончился вчера. "
-                f"Продли его, чтобы всё снова было хорошо 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Купить прокси"
-            callback_data = "buy_proxy"
-        elif time_left_hours == -72:
-            message = (
-                "☀️ <b>Проверка связи!</b>\n\n"
-                "Твой Telegram-прокси уже 3 дня отдыхает без тебя. "
-                "Если он снова нужен, можно быстро вернуть доступ одной кнопкой 💕\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Вернуть прокси"
-            callback_data = f"extend_key_{key_id}"
-        else:  # -168 follow-up
-            message = (
-                "📡 <b>Твой прокси передаёт сигнал</b>\n\n"
-                "Доступ закончился неделю назад. Если прокси ещё нужен, "
-                "его можно восстановить без новой настройки.\n\n"
-                f"Дата окончания: <b>{expiry_str}</b>"
-            )
-            btn_text = "➕ Купить прокси"
-            callback_data = "buy_proxy"
-
-        builder = InlineKeyboardBuilder()
-        builder.button(text="📡 Мои прокси", callback_data="manage_keys")
-        builder.button(text=btn_text, callback_data=callback_data)
-        builder.adjust(2)
-
-        await bot.send_message(
-            chat_id=user_id,
-            text=message,
-            reply_markup=builder.as_markup(),
-            parse_mode="HTML",
-        )
-        logger.info(
-            f"Sent proxy expiry notification to user {user_id} for key {key_id} ({time_left_hours} hours left)."
-        )
-        return True
-    except TelegramForbiddenError as e:
+    except Exception as error:
         logger.warning(
-            f"Cannot send proxy expiry notification to user {user_id}: {e}. Marking as handled."
+            "Expiry reminder delivery failed (%s, mark=%s, error=%s).",
+            product,
+            hours_mark,
+            type(error).__name__,
         )
-        return True
-    except Exception as e:
-        logger.error(f"Error sending proxy expiry notification to user {user_id}: {e}")
         return False
 
 
 async def send_idle_onboarding_notification(
     bot: Bot, user_id: int, hours_mark: int
 ) -> bool:
+    global _notification_backoff_until
     try:
         trial_enabled = _bool_setting("trial_enabled", default=True)
 
@@ -455,7 +298,7 @@ async def send_idle_onboarding_notification(
                 "на своих устройствах."
             )
             primary_text = "🎁 Попробовать бесплатно"
-        elif hours_mark == 24:
+        else:
             message = (
                 "✨ <b>Маленькое напоминание</b>\n\n"
                 "VPN пригодится, когда сайты не открываются, видео тормозит или "
@@ -463,34 +306,19 @@ async def send_idle_onboarding_notification(
                 "У тебя всё ещё доступен бесплатный пробный период — можно проверить без оплаты."
             )
             primary_text = "🎁 Забрать пробный доступ"
-        else:
-            message = (
-                "👋 <b>Последнее напоминание</b>\n\n"
-                "Ты заходил в бот, но так и не подключил VPN. Если доступ ещё актуален, "
-                "можно начать с пробного периода или сразу выбрать подписку."
-            )
-            primary_text = "🎁 Попробовать бесплатно"
-
         if not trial_enabled:
             if hours_mark == 3:
                 message = (
                     "☀️ <b>Ты заходил посмотреть VPN, но ещё не включил доступ.</b>\n\n"
                     "Выбери подходящую подписку и подключи VPN на своих устройствах."
                 )
-            elif hours_mark == 24:
+            else:
                 message = (
                     "✨ <b>Маленькое напоминание</b>\n\n"
                     "VPN пригодится, когда сайты не открываются, видео тормозит или "
                     "нужен стабильный доступ в дороге.\n\n"
                     "Можно выбрать подходящую подписку и подключиться."
                 )
-            else:
-                message = (
-                    "👋 <b>Последнее напоминание</b>\n\n"
-                    "Ты заходил в бот, но так и не подключил VPN. "
-                    "Если доступ ещё актуален, выбери подходящую подписку."
-                )
-
         builder = InlineKeyboardBuilder()
         if trial_enabled:
             builder.button(text=primary_text, callback_data="get_trial")
@@ -516,6 +344,9 @@ async def send_idle_onboarding_notification(
             e,
         )
         return True
+    except TelegramRetryAfter as error:
+        _notification_backoff_until = time.monotonic() + error.retry_after
+        return False
     except Exception as e:
         logger.error(
             "Error sending idle onboarding notification to user %s: %s",
@@ -535,11 +366,14 @@ async def check_idle_onboarding_users(bot: Bot):
             min_age,
             max_age,
             100,
+            exclude_notification_type=ONBOARDING_IDLE_NOTIFICATION_TYPE,
         )
         if not candidates:
             continue
 
         for user in candidates:
+            if time.monotonic() < _notification_backoff_until:
+                return
             try:
                 user_id = int(user["telegram_id"])
             except (TypeError, ValueError):
@@ -578,98 +412,113 @@ async def _process_notification(
     key_id: int | None,
     expiry_date: datetime,
     is_trial: bool,
-    hosts_count: int = 1,
     service_type: str = "xui",
+    expiry_is_current: Callable[[list[dict]], bool] | None = None,
 ) -> bool:
-    current_time = time_utils.get_msk_now()
-    time_left = expiry_date - current_time
-    total_hours_left = math.ceil(time_left.total_seconds() / 3600)
+    if time.monotonic() < _notification_backoff_until:
+        return False
+    marks = PROXY_NOTIFY_HOURS if service_type == "mtg" else (
+        TRIAL_NOTIFY_HOURS if is_trial else PAID_NOTIFY_HOURS
+    )
+    hours_mark = _expiry_reminder_mark(expiry_date, time_utils.get_msk_now(), marks)
+    if hours_mark is None:
+        return False
 
-    marks = TRIAL_NOTIFY_HOURS if is_trial else PAID_NOTIFY_HOURS
-    # Check regular expiry
-    for hours_mark in marks:
-        if hours_mark - 1 < total_hours_left <= hours_mark:
-            base_notification_type = "global_expiry" if key_id is None else "expiry"
-            notification_type = _notification_type_for_expiry_cycle(
-                base_notification_type, expiry_date
-            )
+    base_notification_type = "global_expiry" if key_id is None else "expiry"
+    notification_type = _notification_type_for_expiry_cycle(
+        base_notification_type, expiry_date
+    )
 
-            already_sent = await asyncio.to_thread(
-                database.is_notification_sent,
-                user_id,
-                key_id,
-                notification_type,
-                hours_mark,
-            )
-            if already_sent:
-                return True
+    already_sent = await asyncio.to_thread(
+        database.is_notification_sent,
+        user_id,
+        key_id,
+        notification_type,
+        hours_mark,
+    )
+    if already_sent:
+        return True
 
-            legacy_sent = await asyncio.to_thread(
-                database.is_legacy_notification_sent_for_expiry_window,
-                user_id,
-                key_id,
-                base_notification_type,
-                hours_mark,
-                expiry_date,
-            )
-            if legacy_sent:
-                await asyncio.to_thread(
-                    database.mark_notification_sent,
-                    user_id,
-                    key_id,
-                    notification_type,
-                    hours_mark,
-                )
-                return True
+    legacy_sent = await asyncio.to_thread(
+        database.is_legacy_notification_sent_for_expiry_window,
+        user_id,
+        key_id,
+        base_notification_type,
+        hours_mark,
+        expiry_date,
+    )
+    if legacy_sent:
+        await asyncio.to_thread(
+            database.mark_notification_sent,
+            user_id,
+            key_id,
+            notification_type,
+            hours_mark,
+        )
+        return True
 
-            if key_id is None:  # Global
-                sent_ok = await send_global_subscription_notification(
-                    bot, user_id, hours_mark, expiry_date, hosts_count
-                )
-            elif service_type == "mtg":
-                sent_ok = await send_proxy_expiry_notification(
-                    bot, user_id, key_id, hours_mark, expiry_date
-                )
-            else:
-                sent_ok = await send_subscription_notification(
-                    bot, user_id, key_id, hours_mark, expiry_date, is_trial
-                )
+    if not subscription_operations.try_acquire(user_id):
+        return False
+    try:
+        if expiry_is_current is not None:
+            current_keys = await asyncio.to_thread(database.get_user_keys, user_id)
+            if not expiry_is_current(current_keys):
+                return False
+    finally:
+        subscription_operations.release(user_id)
 
-            if sent_ok:
-                await asyncio.to_thread(
-                    database.mark_notification_sent,
-                    user_id,
-                    key_id,
-                    notification_type,
-                    hours_mark,
-                )
-                return True
+    if service_type == "mtg":
+        product, callback = "Telegram Proxy", f"extend_key_{key_id}"
+    else:
+        product = "Пробный VPN" if is_trial else "Доступ к VPN"
+        callback = "select_host_new_ALL"
+    sent_ok = await _send_expiry_reminder(
+        bot, user_id, expiry_date, hours_mark, product, callback,
+    )
 
-            logger.warning(
-                "Scheduler: Notification send failed for user=%s key_id=%s type=%s mark=%s; not marking as sent.",
-                user_id,
-                key_id,
-                notification_type,
-                hours_mark,
-            )
-            return False
+    if sent_ok:
+        await asyncio.to_thread(
+            database.mark_notification_sent,
+            user_id,
+            key_id,
+            notification_type,
+            hours_mark,
+        )
+        return True
+
+    logger.warning(
+        "Scheduler: Notification send failed for user=%s key_id=%s type=%s mark=%s; not marking as sent.",
+        user_id,
+        key_id,
+        notification_type,
+        hours_mark,
+    )
     return False
-
 
 async def check_expiring_subscriptions(bot: Bot):
     logger.info("Scheduler: Checking for expiring subscriptions...")
-    all_keys = await asyncio.to_thread(database.get_all_keys)
+    all_keys = await asyncio.to_thread(database.get_all_keys, include_banned=False)
     enabled_xui_hosts = await asyncio.to_thread(database.get_enabled_xui_host_names)
     current_time = time_utils.get_msk_now()
     trial_days = configured_trial_days(
         await asyncio.to_thread(database.get_setting, "trial_duration_days")
     )
 
-    # Determine global plan ids (host_name == 'ALL')
-    try:
-        global_plan_ids = await asyncio.to_thread(database.get_global_plan_ids)
-    except Exception:
-        global_plan_ids = set()
+    global_plan_ids = await asyncio.to_thread(database.get_global_plan_ids)
+
+    def is_global_key(key: dict) -> bool:
+        return key.get("service_type", "xui") == "xui" and (
+            key.get("plan_id") in (0, None)
+            or database.is_global_xui_key(key, global_plan_ids)
+        )
+
+    def latest_expiry(keys: list[dict]) -> datetime | None:
+        return max(
+            (expiry for key in keys if (
+                expiry := time_utils.parse_iso_to_msk(key.get("expiry_date"))
+            )),
+            default=None,
+        )
 
     # Build per-user buckets for global subscription keys. Trial XUI access is
     # also a global subscription in the product flow, even though its DB keys
@@ -698,100 +547,56 @@ async def check_expiring_subscriptions(bot: Bot):
         except Exception:
             remaining_keys.append(key)
 
-    # 1. Process GLOBAL paid and trial notifications
-    processed_global_users: set[int] = set()
-    active_global_users: set[int] = set()
-
-    async def _process_global_bucket(
-        user_id: int, keys: list[dict], *, is_trial: bool
-    ) -> None:
+    global_users_handled: set[int] = set()
+    for user_id in paid_global_keys_by_user.keys() | trial_global_keys_by_user.keys():
         try:
-            expiry_dates: list[datetime] = []
-            for k in keys:
-                if not k.get("expiry_date"):
-                    continue
-                dt = time_utils.parse_iso_to_msk(k["expiry_date"])
-                if dt:
-                    expiry_dates.append(dt)
-                    if dt > current_time:
-                        active_global_users.add(user_id)
+            paid = paid_global_keys_by_user.get(user_id, [])
+            trial = trial_global_keys_by_user.get(user_id, [])
 
-            if not expiry_dates:
-                return
-
-            earliest_expiry = min(expiry_dates)
-            if is_trial:
-                time_left = earliest_expiry - current_time
-                total_hours_left = math.ceil(time_left.total_seconds() / 3600)
-                for hours_mark in TRIAL_NOTIFY_HOURS:
-                    if hours_mark - 1 < total_hours_left <= hours_mark:
-                        old_type = _notification_type_for_expiry_cycle(
-                            "expiry", earliest_expiry
-                        )
-                        already_handled_by_old_per_host_flow = False
-                        for key in keys:
-                            key_id = key.get("key_id")
-                            if key_id is None:
-                                continue
-                            already_sent = await asyncio.to_thread(
-                                database.is_notification_sent,
-                                user_id,
-                                int(key_id),
-                                old_type,
-                                hours_mark,
-                            )
-                            if already_sent:
-                                already_handled_by_old_per_host_flow = True
-                                break
-
-                            legacy_sent = await asyncio.to_thread(
-                                database.is_legacy_notification_sent_for_expiry_window,
-                                user_id,
-                                int(key_id),
-                                "expiry",
-                                hours_mark,
-                                earliest_expiry,
-                            )
-                            if legacy_sent:
-                                already_handled_by_old_per_host_flow = True
-                                break
-
-                        if already_handled_by_old_per_host_flow:
-                            new_type = _notification_type_for_expiry_cycle(
-                                "global_expiry", earliest_expiry
-                            )
-                            await asyncio.to_thread(
-                                database.mark_notification_sent,
-                                user_id,
-                                None,
-                                new_type,
-                                hours_mark,
-                            )
-                            processed_global_users.add(user_id)
-                            return
-
-            global_window_processed = await _process_notification(
-                bot,
-                user_id,
-                None,
-                earliest_expiry,
-                is_trial=is_trial,
-                hosts_count=len(keys),
+            paid_expiry = latest_expiry(paid)
+            trial_expiry = latest_expiry(trial)
+            expiry = max((value for value in (paid_expiry, trial_expiry) if value), default=None)
+            if expiry is None:
+                continue
+            is_trial = expiry == trial_expiry and (
+                paid_expiry is None or paid_expiry < min(expiry, current_time)
             )
-            if global_window_processed:
-                processed_global_users.add(user_id)
+            if expiry > current_time:
+                global_users_handled.add(user_id)
 
-        except Exception as e:
-            label = "TRIAL GLOBAL" if is_trial else "GLOBAL"
-            logger.error(f"Error processing {label} expiry for user {user_id}: {e}")
+            if is_trial:
+                hours_mark = _expiry_reminder_mark(expiry, current_time, TRIAL_NOTIFY_HOURS)
+                if hours_mark is not None:
+                    old_type = _notification_type_for_expiry_cycle("expiry", expiry)
+                    for key in trial:
+                        key_id = key.get("key_id")
+                        if key_id is None:
+                            continue
+                        already_sent = await asyncio.to_thread(
+                            database.is_notification_sent,
+                            user_id, key_id, old_type, hours_mark,
+                        ) or await asyncio.to_thread(
+                            database.is_legacy_notification_sent_for_expiry_window,
+                            user_id, key_id, "expiry", hours_mark, expiry,
+                        )
+                        if already_sent:
+                            await asyncio.to_thread(
+                                database.mark_notification_sent, user_id, None,
+                                _notification_type_for_expiry_cycle("global_expiry", expiry),
+                                hours_mark,
+                            )
+                            break
 
-    for user_id, keys in paid_global_keys_by_user.items():
-        await _process_global_bucket(user_id, keys, is_trial=False)
-
-    for user_id, keys in trial_global_keys_by_user.items():
-        if user_id in active_global_users or user_id in processed_global_users:
-            continue
-        await _process_global_bucket(user_id, keys, is_trial=True)
+            if await _process_notification(
+                bot, user_id, None, expiry, is_trial=is_trial,
+                expiry_is_current=lambda current: latest_expiry([
+                    key for key in current
+                    if is_global_key(key) and key.get("host_name") in enabled_xui_hosts
+                ]) == expiry,
+            ):
+                global_users_handled.add(user_id)
+        except Exception as error:
+            logger.warning("Global expiry evaluation failed (%s).", type(error).__name__)
 
     # 2. Process Regular, Trial and MTG keys.
     # If the user has an active global VPN subscription, skip other XUI
@@ -812,9 +617,7 @@ async def check_expiring_subscriptions(bot: Bot):
             is_trial = is_trial_xui_key(key, trial_days)
             service_type = key.get("service_type", "xui")
 
-            if (
-                user_id in active_global_users or user_id in processed_global_users
-            ) and service_type != "mtg":
+            if user_id in global_users_handled and service_type != "mtg":
                 continue
 
             await _process_notification(
@@ -824,6 +627,9 @@ async def check_expiring_subscriptions(bot: Bot):
                 expiry_date,
                 is_trial,
                 service_type=service_type,
+                expiry_is_current=lambda current: latest_expiry([
+                    key for key in current if key.get("key_id") == key_id
+                ]) == expiry_date,
             )
 
         except Exception as e:
@@ -993,6 +799,7 @@ async def sync_keys_with_panels():
         logger.info("Scheduler: No hosts configured in the database. Sync skipped.")
         return
 
+    global_plan_ids = await asyncio.to_thread(database.get_global_plan_ids)
     for host in all_hosts:
         host_name = host["host_name"]
         if _is_host_in_failure_backoff(host_name):
@@ -1062,6 +869,19 @@ async def sync_keys_with_panels():
                             new_connection_string, current_db_string
                         )
                     )
+                    is_global = (
+                        db_key.get("plan_id") == 0
+                        or database.is_global_xui_key(db_key, global_plan_ids)
+                    )
+                    if is_global:
+                        if connection_string_changed and server_client.id == db_key["xui_client_uuid"]:
+                            updated = await asyncio.to_thread(
+                                database.update_key_connection_string,
+                                db_key["key_id"], new_connection_string, current_db_string,
+                            )
+                            total_affected_records += bool(updated)
+                        continue
+
                     if server_expiry_ms <= 0:
                         # Defensive guard: some panels can transiently return invalid expiry=0.
                         # Never overwrite DB expiry with epoch-like values.
@@ -1246,14 +1066,20 @@ async def auto_provision_new_hosts_for_global_users(
             progress()
         # Most users have complete access; avoid reserving them unnecessarily.
         snapshot_now = time_utils.get_msk_now()
-        active_snapshot_hosts = {
-            k.get("host_name")
+        active_snapshot = [
+            (k.get("host_name"), time_utils.get_timestamp_ms(expiry))
             for k in user_keys
             if k.get("service_type", "xui") == "xui"
             and (expiry := time_utils.parse_iso_to_msk(k.get("expiry_date")))
             and expiry > snapshot_now
+        ]
+        if not active_snapshot:
+            continue
+        active_snapshot_hosts = {host for host, _ in active_snapshot}
+        active_snapshot_expiries = {
+            expiry for host, expiry in active_snapshot if host in enabled_host_names
         }
-        if not active_snapshot_hosts or enabled_host_names <= active_snapshot_hosts:
+        if enabled_host_names <= active_snapshot_hosts and len(active_snapshot_expiries) == 1:
             continue
         if not subscription_operations.try_acquire(user_id):
             continue  # A foreground grant will finish; retry on the next pass.
@@ -1266,56 +1092,69 @@ async def auto_provision_new_hosts_for_global_users(
             active_paid_global_keys = []
             active_trial_keys = []
             active_xui_keys = []
+            existing_global_keys: dict[str, list[tuple[dict, datetime]]] = {}
             for k in user_keys:
                 try:
                     expiry = time_utils.parse_iso_to_msk(k.get("expiry_date"))
-                    if not expiry or expiry <= now:
+                    if not expiry or k.get("service_type", "xui") != "xui":
                         continue
-                    if k.get("service_type", "xui") != "xui":
+                    plan_id = int(k.get("plan_id") or 0)
+                    is_global = plan_id <= 0 or database.is_global_xui_key(k, global_plan_ids)
+                    if is_global and k["host_name"] in enabled_host_names:
+                        existing_global_keys.setdefault(k["host_name"], []).append((k, expiry))
+                    if expiry <= now:
                         continue
                     active_xui_keys.append(k)
-                    plan_id = int(k.get("plan_id") or 0)
                     if plan_id == 0:
                         active_trial_keys.append(k)
-                    elif database.is_global_xui_key(k, global_plan_ids):
+                    elif is_global:
                         active_paid_global_keys.append(k)
                 except (ValueError, TypeError):
                     continue
 
-            provisioning_source_keys = active_paid_global_keys or active_trial_keys
+            provisioning_source_keys = active_paid_global_keys + active_trial_keys
             if not provisioning_source_keys:
                 continue  # No active global access for this user
+
+            enabled_sources = [
+                key for key in provisioning_source_keys
+                if key["host_name"] in enabled_host_names
+            ]
+            source_expiries = [
+                (key, time_utils.parse_iso_to_msk(key["expiry_date"]))
+                for key in enabled_sources or provisioning_source_keys
+            ]
+            # Legacy terms can differ after a panel outage. Retain the latest
+            # local grant and let state enforcement apply it to all panels.
+            target_expiry_ms = max(
+                time_utils.get_timestamp_ms(expiry) for _, expiry in source_expiries
+            )
+            repair_ids = []
+            for entries in existing_global_keys.values():
+                active_entries = [(key, expiry) for key, expiry in entries if expiry > now]
+                # Reuse a single existing identity when this host fell behind.
+                affected = active_entries or [max(entries, key=lambda item: item[1])]
+                repair_ids.extend(
+                    key["key_id"] for key, expiry in affected
+                    if time_utils.get_timestamp_ms(expiry) != target_expiry_ms
+                )
+            if repair_ids and not await asyncio.to_thread(
+                database.set_xui_keys_expiry, user_id, repair_ids, target_expiry_ms,
+            ):
+                total_errors += 1
+                continue
 
             # Count any active XUI key on the host as existing access. This
             # avoids duplicate panel clients and also lets trial self-heal.
             existing_hosts = {
                 k.get("host_name") for k in active_xui_keys if k.get("host_name")
             }
+            existing_hosts.update(existing_global_keys)
 
             # Find missing hosts
             missing_hosts = enabled_host_names - existing_hosts
             if not missing_hosts:
                 continue  # User has keys on all hosts
-
-            # Calculate target expiry from the soonest-expiring source key.
-            try:
-                min_expiry_dt = min(
-                    time_utils.parse_iso_to_msk(k["expiry_date"])
-                    for k in provisioning_source_keys
-                    if time_utils.parse_iso_to_msk(k.get("expiry_date"))
-                )
-                remaining_seconds = int((min_expiry_dt - now).total_seconds())
-            except (ValueError, TypeError):
-                min_expiry_dt = None
-                remaining_seconds = 0
-
-            if remaining_seconds <= 0 or not min_expiry_dt:
-                logger.warning(
-                    f"Scheduler: User {user_id} has global subscription but no valid expiry. Skipping."
-                )
-                continue
-
-            target_expiry_ms = time_utils.get_timestamp_ms(min_expiry_dt)
 
             # Pick deterministic global plan id for paid users. Trial keys stay
             # plan_id=0 so later paid conversion still recognizes them as trial.
@@ -1368,11 +1207,12 @@ async def auto_provision_new_hosts_for_global_users(
                             email=email,
                             target_expiry_ms=target_expiry_ms,
                             telegram_id=str(user_id),
+                            preserve_longer_expiry=False,
                         ),
                         timeout=provision_timeout,
                     )
 
-                    if res:
+                    if res and int(res["expiry_timestamp_ms"]) == target_expiry_ms:
                         # Persist to database
                         existing_key = await asyncio.to_thread(
                             database.get_key_by_email, res["email"]

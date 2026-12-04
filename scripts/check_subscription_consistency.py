@@ -13,6 +13,7 @@ import argparse
 import json
 import sqlite3
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -116,6 +117,19 @@ def _format_user(user_id: int, username: str | None, show_identities: bool) -> s
     return f"user_hash={user_id % 100000:05d}"
 
 
+def _different_expiry_users(rows, enabled_hosts, global_users):
+    expiries = defaultdict(set)
+    for row in rows:
+        user = (row["telegram_id"], row.get("username"))
+        if row["host_name"] not in enabled_hosts or user not in global_users:
+            continue
+        deadline = datetime.fromisoformat(row["expiry_date"])
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        expiries[user].add(int(deadline.timestamp() * 1000))
+    return {user for user, deadlines in expiries.items() if len(deadlines) > 1}
+
+
 def main() -> int:
     assert (
         _masked_host_url("https://user:password@example.com:8443/secret/path?token=x")
@@ -160,9 +174,8 @@ def main() -> int:
         for row in duplicate_urls:
             print(f"  - {_masked_host_url(row['host_url'])}: {row['hosts']}")
 
-    trial_by_user, paid_global_by_user = _coverage_by_product(
-        _active_key_rows(conn), global_plan_ids
-    )
+    active_rows = _active_key_rows(conn)
+    trial_by_user, paid_global_by_user = _coverage_by_product(active_rows, global_plan_ids)
 
     issues = 0
 
@@ -198,10 +211,17 @@ def main() -> int:
 
     if issues:
         print(f"\nFAIL: {issues} incomplete global access record(s).")
-        return 1
 
-    print("\nOK: all active global access records cover every enabled host.")
-    return 0
+    drift = _different_expiry_users(
+        active_rows, enabled_hosts, trial_by_user.keys() | paid_global_by_user.keys()
+    )
+    for user_id, username in sorted(drift):
+        print(f"  EXPIRY_MISMATCH {_format_user(user_id, username, args.show_identities)}")
+    if drift:
+        print(f"\nFAIL: {len(drift)} global access record(s) with different expiry times.")
+    if not issues and not drift:
+        print("\nOK: all active global access records cover every enabled host with matching expiry.")
+    return int(bool(issues or drift))
 
 
 if __name__ == "__main__":

@@ -27,7 +27,8 @@ def main() -> None:
     assert "seconds_to_add=days_to_add * 86400" in route
     assert "global_base_dt = max(" in route
     assert "target_expiry_ms=global_target_expiry_ms" in route
-    assert "preserve_longer_expiry=True" in route
+    assert "preserve_longer_expiry=False" in route
+    assert "set_xui_keys_expiry(" in route
     assert 'plan.get("service_type") == "mtg"' in route
     assert "mtg_api.renew_proxy_for_user(" in route
     assert "mtg_api.create_proxy_for_user(" in route
@@ -51,7 +52,9 @@ def main() -> None:
     assert 'request.form.get("days") or "0"' in adjust_route
     assert "Дни и часы должны быть целыми числами." in adjust_route
     assert "positive_target_ms" in adjust_route
-    assert "preserve_longer_expiry=True" in adjust_route
+    assert "preserve_longer_expiry=not is_global" in adjust_route
+    assert "if total_seconds > 0 or is_global:" in adjust_route
+    assert "set_xui_keys_expiry(" in adjust_route
     assert "mtg_api.get_proxy_details(" in adjust_route
     print("Admin manual subscription safeguards: OK")
 

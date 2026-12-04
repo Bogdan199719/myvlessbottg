@@ -38,13 +38,6 @@ def main() -> int:
     assert "без изменения даты окончания" in handlers_source
     assert "if issued_count != len(hosts):" in app_source
     assert "Статистика не начислена" in app_source
-    assert "PAID_NOTIFY_HOURS = {24, 1, 0, -24, -72, -168}" in scheduler_source
-    assert "TRIAL_NOTIFY_HOURS = {1, 0, -24, -72}" in scheduler_source
-    assert "ONBOARDING_IDLE_NOTIFY_HOURS = (3, 24, 72)" in scheduler_source
-    assert 'ONBOARDING_IDLE_NOTIFICATION_TYPE = "onboarding_idle"' in scheduler_source
-    assert "Твоя подписка уже 3 дня отдыхает без тебя" in scheduler_source
-    assert "Подписка закончилась неделю назад" in scheduler_source
-    assert "Ты заходил посмотреть VPN" in scheduler_source
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         os.environ["DB_PATH"] = str(Path(tmp_dir) / "test.db")

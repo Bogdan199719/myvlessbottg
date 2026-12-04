@@ -20,7 +20,7 @@ from shop_bot.utils.admin_ids import is_admin_telegram_id, parse_admin_telegram_
 from aiogram import Bot, Router, F, types, html
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.types import BufferedInputFile
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.enums import ChatMemberStatus
@@ -116,6 +116,18 @@ async def _send_to_admins(bot: Bot, text: str, **kwargs) -> int:
         except Exception:
             logger.exception("Failed to send a Telegram message to an administrator.")
     return sent_count
+
+
+async def _notify_p2p_declined(bot: Bot, user_id: int) -> str:
+    try:
+        await bot.send_message(
+            user_id,
+            "❌ Оплата не подтверждена. Свяжитесь с поддержкой для уточнения причин.",
+        )
+    except Exception as error:
+        logger.warning("P2P decline notification failed (%s).", type(error).__name__)
+        return "Заявка отклонена. Уведомление пользователю не доставлено."
+    return "Заявка отклонена. Уведомление отправлено пользователю."
 
 
 class _BestEffortProcessingMessage:
@@ -1378,6 +1390,9 @@ def get_user_router() -> Router:
     async def confirm_broadcast_handler(
         callback: types.CallbackQuery, state: FSMContext, bot: Bot
     ):
+        if not _is_admin(callback.from_user.id):
+            await callback.answer("У вас нет прав.", show_alert=True)
+            return
         await callback.message.edit_text(
             "⏳ Начинаю рассылку... Это может занять некоторое время."
         )
@@ -1397,7 +1412,7 @@ def get_user_router() -> Router:
 
         await state.clear()
 
-        users = get_all_users()
+        users = await asyncio.to_thread(get_all_users)
         logger.info(f"Broadcast: Starting to iterate over {len(users)} users.")
 
         sent_count = 0
@@ -1411,12 +1426,17 @@ def get_user_router() -> Router:
                 continue
 
             try:
-                await bot.copy_message(
+                request = dict(
                     chat_id=user_id,
                     from_chat_id=original_message.chat.id,
                     message_id=original_message.message_id,
                     reply_markup=final_keyboard,
                 )
+                try:
+                    await bot.copy_message(**request)
+                except TelegramRetryAfter as error:
+                    await asyncio.sleep(error.retry_after)
+                    await bot.copy_message(**request)
 
                 sent_count += 1
                 await asyncio.sleep(0.1)
@@ -1907,10 +1927,13 @@ def get_user_router() -> Router:
                     email=email,
                     target_expiry_ms=target_expiry_ms,
                     telegram_id=str(user_id),
+                    preserve_longer_expiry=False,
                 )
                 if not result:
                     continue
                 panel_mutated = True
+                if int(result["expiry_timestamp_ms"]) != target_expiry_ms:
+                    continue
 
                 expiry_datetime = time_utils.from_timestamp_ms(
                     result["expiry_timestamp_ms"]
@@ -3764,11 +3787,7 @@ def get_user_router() -> Router:
             return
 
         delete_p2p_request(request_id)
-        await message.bot.send_message(
-            pending["user_id"],
-            "❌ Оплата не подтверждена. Свяжитесь с поддержкой для уточнения причин.",
-        )
-        await message.answer("Пользователь получил отказ в ручном подтверждении.")
+        await message.answer(await _notify_p2p_declined(message.bot, pending["user_id"]))
 
     @user_router.callback_query(F.data.startswith("p2p_approve_"))
     async def admin_approve_p2p_callback(callback: types.CallbackQuery, bot: Bot):
@@ -3816,10 +3835,8 @@ def get_user_router() -> Router:
 
         delete_p2p_request(request_id)
         await callback.answer("Заявка отклонена.")
-        await callback.message.edit_text("❌ Заявка отклонена. Пользователь уведомлен.")
-        await callback.bot.send_message(
-            pending["user_id"],
-            "❌ Оплата не подтверждена. Свяжитесь с поддержкой для уточнения причин.",
+        await callback.message.edit_text(
+            await _notify_p2p_declined(callback.bot, pending["user_id"])
         )
 
     @user_router.message(F.text)
@@ -4486,6 +4503,18 @@ async def _execute_payment_for_hosts(
     primary_key_id: int | None = None
     unavailable_hosts = set()
     if purchase_host_name == "ALL":
+        if target_expiry_ms and preserve_longer_expiry:
+            target_hosts = {name for name, _ in hosts_to_process}
+            local_keys = await asyncio.to_thread(get_user_keys, user_id)
+            target_expiry_ms = max(
+                [target_expiry_ms] + [
+                    time_utils.get_timestamp_ms(expiry)
+                    for key in local_keys
+                    if key.get("service_type", "xui") == "xui"
+                    and key.get("host_name") in target_hosts
+                    and (expiry := time_utils.parse_iso_to_msk(key.get("expiry_date")))
+                ]
+            )
         now = time_utils.get_msk_now()
         for health in await asyncio.to_thread(get_all_xui_host_health):
             checked = time_utils.parse_iso_to_msk(health.get("checked_at"))
@@ -4514,7 +4543,9 @@ async def _execute_payment_for_hosts(
                     email=h_email,
                     target_expiry_ms=int(target_expiry_ms),
                     telegram_id=str(user_id),
-                    preserve_longer_expiry=preserve_longer_expiry,
+                    preserve_longer_expiry=(
+                        preserve_longer_expiry and purchase_host_name != "ALL"
+                    ),
                 )
             else:
                 res = await xui_api.create_or_update_key_on_host(
@@ -4525,7 +4556,11 @@ async def _execute_payment_for_hosts(
                 )
             if metadata is not None and not _payment_attempt_is_current(metadata):
                 return
-            if not res:
+            if not res or (
+                purchase_host_name == "ALL"
+                and target_expiry_ms
+                and int(res["expiry_timestamp_ms"]) != target_expiry_ms
+            ):
                 return
 
             if existing_key_db:

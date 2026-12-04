@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from datetime import timedelta
+from html import escape
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -256,6 +257,7 @@ async def check_payment():
         "update_key_info": fake.update_key_info, "update_key_plan_id": lambda *args: True,
         "add_new_key": fake.add_new_key,
         "asyncio": asyncio, "get_all_xui_host_health": lambda: [],
+        "get_user_keys": lambda user: [],
     }
     fn = load_function("src/shop_bot/bot/handlers.py", "_execute_payment_for_hosts", namespace)
     target = time_utils.get_timestamp_ms(time_utils.get_msk_now() + timedelta(days=30))
@@ -266,7 +268,7 @@ async def check_payment():
     assert [r["host_name"] for r in results] == [h["host_name"] for h in HOSTS if h["host_name"] != fake.fail_host]
     assert fake.calls[0]["email"] == existing["key_email"]
     assert all(c["target_expiry_ms"] == target for c in fake.calls)
-    assert all(c["preserve_longer_expiry"] for c in fake.calls)
+    assert all(not c["preserve_longer_expiry"] for c in fake.calls)
 
     # Fresh panel outage is deferred; a recovered or stale health result is retried.
     deferred = HOSTS[0]["host_name"]
@@ -309,7 +311,7 @@ def check_admin(custom=False, fail=False, db_fail=False, new=False):
         keys = []
     namespace = {
         "request": SimpleNamespace(form={"custom_days": "7"} if custom else {"plan_id": "1"}),
-        "get_user": lambda user: {}, "get_plan_by_id": lambda plan: {"plan_id": 1, "host_name": "ALL", "months": 1, "service_type": "xui"},
+        "get_user": lambda user: {}, "get_plan_by_id": lambda plan: {"plan_id": 1, "host_name": "ALL", "months": 1, "service_type": "xui", "plan_name": "Synthetic"},
         "get_user_keys": lambda user: keys, "get_all_hosts": lambda **kwargs: HOSTS,
         "get_next_key_number": lambda user: 1, "time_utils": time_utils, "timedelta": timedelta,
         "asyncio": asyncio, "xui_api": fake, "run_panel_jobs": panel_jobs.run_panel_jobs,
@@ -318,6 +320,9 @@ def check_admin(custom=False, fail=False, db_fail=False, new=False):
         "update_key_plan_id": lambda *args: True,
         "add_new_key": (lambda *args, **kwargs: None) if db_fail else fake.add_new_key,
         "update_user_stats": lambda *args: stats.append(args),
+        "set_xui_keys_expiry": lambda *args: True,
+        "_notify_subscription_change": lambda *args: None,
+        "escape": escape,
         "_bot_controller": SimpleNamespace(get_status=lambda: {"is_running": False}, get_bot_instance=lambda: None),
         "flash": lambda msg, category: flashes.append((msg, category)),
         "redirect": lambda url: url, "url_for": lambda name: name,
@@ -329,7 +334,7 @@ def check_admin(custom=False, fail=False, db_fail=False, new=False):
         fn(101)
     assert len(fake.calls) == 15, flashes
     assert len({c["target_expiry_ms"] for c in fake.calls}) == 1
-    assert all(c["preserve_longer_expiry"] == (not custom and not new) for c in fake.calls)
+    assert all(not c["preserve_longer_expiry"] for c in fake.calls)
     if custom:
         assert abs(fake.calls[0]["target_expiry_ms"] - time_utils.get_timestamp_ms(time_utils.get_msk_now() + timedelta(days=7))) < 2000
     elif new:
